@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using DotNet.Testcontainers.Containers;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry;
@@ -17,8 +18,9 @@ namespace OtelTailLogs.Benchmarks;
 /// <remarks>
 /// <para>
 /// <see cref="InMemoryExporter{T}"/> / no-op <see cref="BaseExporter{LogRecord}"/> and OTLP all plug into the same
-/// <see cref="BatchLogRecordExportProcessor"/>. Tail alignment overhead is dominated by <c>LogRecord.Copy()</c>; OTLP adds
-/// serialization, HTTP, and back-pressure on top of that baseline.
+/// <see cref="BatchLogRecordExportProcessor"/>. For this stack the SDK uses the shared <c>LogRecord</c> pool, so tail-buffered
+/// correlated logs retain live pooled records (<c>Buffer()</c> + refcount) instead of <c>LogRecord.Copy()</c> after the first rental;
+/// OTLP adds serialization, HTTP, and back-pressure on top of processor cost.
 /// </para>
 /// </remarks>
 internal static class Program
@@ -34,7 +36,10 @@ internal static class Program
         var scenario = ParseArg(args, "--scenario", "tail");
         var threads = ParseIntArg(args, "--threads", 4);
         var totalLogs = ParseIntArg(args, "--total-logs", 100_000);
+        var headSamplingPercent = ParseDoubleArg(args, "--head-sample-percent", 50.0);
+        var simulateSpanDelayMs = Math.Clamp(ParseIntArg(args, "--simulate-span-delay-ms", 0), 0, 120_000);
         var forceGcStart = args.Contains("--gc-start");
+        var forceActivityListenerAllData = args.Contains("--activity-listener-all-data");
 
         var sinkMode = ParseArg(args, "--sink", "none");
         var export = ParseArg(args, "--export", "noop");
@@ -90,7 +95,7 @@ internal static class Program
             otlpBase = null;
         }
 
-        using var listen = ListenAll();
+        using var activitySamplingLease = SubscribeForcedActivitySamplingAllData(forceActivityListenerAllData);
 
         if (forceGcStart)
         {
@@ -106,7 +111,7 @@ internal static class Program
             var allocatedStart = GC.GetTotalAllocatedBytes(true);
 
             var sw = Stopwatch.StartNew();
-            Run(scenario, threads, totalLogs, export, otlpBase);
+            Run(scenario, threads, totalLogs, export, otlpBase, headSamplingPercent, simulateSpanDelayMs);
             sw.Stop();
 
             var allocatedEnd = GC.GetTotalAllocatedBytes(true);
@@ -121,7 +126,9 @@ internal static class Program
             var exportLabel = export.Equals("otlp", StringComparison.OrdinalIgnoreCase)
                 ? $"otlp base={otlpBase}"
                 : "noop-batch";
-            Console.WriteLine($"scenario={scenario} threads={threads} totalLogs={totalLogs} export={exportLabel}");
+            Console.WriteLine(
+                $"scenario={scenario} threads={threads} totalLogs={totalLogs} export={exportLabel} " +
+                $"headSamplePercent={headSamplingPercent.ToString("G", CultureInfo.InvariantCulture)} simulateSpanDelayMs={simulateSpanDelayMs} forceActivityListenerAllData={forceActivityListenerAllData}");
             Console.WriteLine($"elapsedMs={sw.ElapsedMilliseconds} logsPerSec={logsPerSec:F0}");
             Console.WriteLine(
                 $"allocatedBytesTotal≈{allocatedEnd - allocatedStart:N0} bytesPerLog≈{bytesPerLog:F1} (process-wide, precise counter)");
@@ -160,6 +167,10 @@ internal static class Program
             "  --otlp-base URL     (e.g. http://localhost:4318; also OTEL_EXPORTER_OTLP_ENDPOINT)\n" +
             "  --sink none|hyperdx  (starts HyperDX local via Testcontainers; implies --export otlp)\n" +
             "  --gc-start\n" +
+            "  --head-sample-percent N   (tail + baseline tracer root ratio 0–100; default 50)\n" +
+            "  --simulate-span-delay-ms N   (sleep after emit, before Activity dispose; stresses buffer residency / GC)\n" +
+            "                                (clamped 0–120000; wall-clock explodes — use small total-logs)\n" +
+            "  --activity-listener-all-data   (forces every Activity sampled as AllData; skews ratios — default off)\n" +
             "Deprecated: --real-otlp → --export otlp\n" +
             "Env: BENCHMARK_HYPERDX_IMAGE (optional), BENCHMARK_DOCKER_HOST (default localhost)\n" +
             "Micro-benchmarks: dotnet run -c Release --project ../OtelTailLogs.MicroBenchmarks");
@@ -170,11 +181,17 @@ internal static class Program
         int threads,
         int totalLogs,
         string export,
-        string? otlpBase)
+        string? otlpBase,
+        double headSamplingPercent,
+        int simulateSpanDelayMs)
     {
         var perThread = Math.Max(1, totalLogs / Math.Max(1, threads));
         var hub = new TraceLogCoordinationHub();
-        var samplingOptions = new SamplingOptions { EnableTailSampling = true, SamplingPercent = 50 };
+        var samplingOptions = new SamplingOptions
+        {
+            EnableTailSampling = scenario.Equals("tail", StringComparison.OrdinalIgnoreCase),
+            SamplingPercent = headSamplingPercent,
+        };
 
         BaseProcessor<LogRecord> logRoot;
 
@@ -225,6 +242,11 @@ internal static class Program
                 {
                     using var act = activitySource.StartActivity("work");
                     log.LogInformation("msg {T} {N}", i, n);
+                    // Consumers control real span length; approximate worst-case buffering after emit.
+                    if (simulateSpanDelayMs > 0)
+                    {
+                        Thread.Sleep(simulateSpanDelayMs);
+                    }
                 }
             });
     }
@@ -241,7 +263,57 @@ internal static class Program
 
         return Sdk.CreateTracerProviderBuilder()
             .AddSource("Bench")
+            .SetSampler(CreateHarnessHeadParentSampler(samplingOptions.SamplingPercent))
             .Build();
+    }
+
+    private static Sampler CreateHarnessHeadParentSampler(double samplingPercent0To100)
+    {
+        var ratio = Math.Clamp(samplingPercent0To100 / 100.0, 0.0, 1.0);
+        var rootSampler = new TraceIdRatioBasedSampler(ratio);
+
+        return new ParentBasedSampler(
+            rootSampler,
+            HarnessAlwaysOn,
+            HarnessRecordOnly,
+            HarnessAlwaysOn,
+            HarnessRecordOnly);
+    }
+
+    private static readonly Sampler HarnessAlwaysOn = new AlwaysOnSampler();
+
+    private static readonly Sampler HarnessRecordOnly = new HarnessRecordOnlySampler();
+
+    private sealed class HarnessRecordOnlySampler : Sampler
+    {
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
+            => new(SamplingDecision.RecordOnly);
+    }
+
+    private static IDisposable SubscribeForcedActivitySamplingAllData(bool enable)
+    {
+        if (!enable)
+        {
+            return NullDisposable.Instance;
+        }
+
+        var l = new ActivityListener
+        {
+            ShouldListenTo = _ => true,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+        };
+
+        ActivitySource.AddActivityListener(l);
+        return l;
+    }
+
+    private sealed class NullDisposable : IDisposable
+    {
+        internal static readonly NullDisposable Instance = new();
+
+        public void Dispose()
+        {
+        }
     }
 
     private static BaseProcessor<LogRecord> BuildExportPipeline(string export, string? otlpBase)
@@ -270,17 +342,6 @@ internal static class Program
             maxExportBatchSize: 512);
     }
 
-    private static ActivityListener ListenAll()
-    {
-        var l = new ActivityListener
-        {
-            ShouldListenTo = _ => true,
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-        };
-        ActivitySource.AddActivityListener(l);
-        return l;
-    }
-
     private static string ParseArg(string[] args, string name, string def)
     {
         for (var i = 0; i < args.Length - 1; i++)
@@ -297,7 +358,13 @@ internal static class Program
     private static int ParseIntArg(string[] args, string name, int def)
     {
         var s = ParseArg(args, name, def.ToString());
-        return int.TryParse(s, out var v) ? v : def;
+        return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : def;
+    }
+
+    private static double ParseDoubleArg(string[] args, string name, double def)
+    {
+        var s = ParseArg(args, name, def.ToString(CultureInfo.InvariantCulture));
+        return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : def;
     }
 }
 

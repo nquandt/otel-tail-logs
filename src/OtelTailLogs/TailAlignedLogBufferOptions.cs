@@ -58,5 +58,6 @@ public enum TailAlignedBufferSignalKind
     EarlyFlushForPerTraceCap,
     EarlyFlushForDistinctTracesCap,
     BypassCopyFailed,
+    /// <summary>Emitted after drain from <see cref="TailAlignedLogBufferProcessor"/> force flush shutdown or dispose; see <see cref="TailAlignedBufferSignal.Depth"/> for count flushed.</summary>
     HeavyBufferFlush,
 }

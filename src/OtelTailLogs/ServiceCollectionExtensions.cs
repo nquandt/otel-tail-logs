@@ -11,7 +11,8 @@ namespace OtelTailLogs;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Adds <see cref="TraceLogCoordinationHub"/> (singleton) and optional configuration for <see cref="TailAlignedLogBufferOptions"/>.
+    /// Registers <see cref="TraceLogCoordinationHub"/> (singleton) and <see cref="TailAlignedLogBufferOptions"/>.
+    /// Required for both tail-aligned logs and <see cref="TailSamplingTracerProviderBuilderExtensions.AddTailSampling(OpenTelemetry.Trace.TracerProviderBuilder, SamplingOptions)"/> (span-end → hub).
     /// </summary>
     public static IServiceCollection AddTailAlignedLogBuffering(
         this IServiceCollection services,
@@ -32,7 +33,8 @@ public static class ServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Builds <see cref="TailAlignedLogBufferProcessor"/> wrapping OTLP batch (or simple) export, with optional <see cref="IHttpClientFactory"/> when registered (named client <c>OtlpLogExporter</c>).
+    /// Builds <see cref="TailAlignedLogBufferProcessor"/> wrapping OTLP batch (or simple) export, with optional <see cref="IHttpClientFactory"/> when registered (named client <see cref="OtelTailLogsHttpClients.OtlpLogExporter"/>).
+    /// Prefer <see cref="TailAlignedOtlpLoggerExtensions.AddTailAlignedOtlpExporter(OpenTelemetryLoggerOptions, Action{OtlpExporterOptions, LogRecordExportProcessorOptions}?, bool)"/> when configuring <c>AddOpenTelemetry().WithLogging</c>; use this factory when you need a custom <c>Func&lt;IServiceProvider, …&gt;</c> processor registration.
     /// </summary>
     public static BaseProcessor<LogRecord> CreateTailAlignedOtlpLogProcessor(
         IServiceProvider serviceProvider,
@@ -41,8 +43,19 @@ public static class ServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
 
-        var hub = serviceProvider.GetRequiredService<TraceLogCoordinationHub>();
-        var bufferOptions = serviceProvider.GetRequiredService<IOptions<TailAlignedLogBufferOptions>>().Value;
+        TraceLogCoordinationHub hub;
+        TailAlignedLogBufferOptions bufferOptions;
+        try
+        {
+            hub = serviceProvider.GetRequiredService<TraceLogCoordinationHub>();
+            bufferOptions = serviceProvider.GetRequiredService<IOptions<TailAlignedLogBufferOptions>>().Value;
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new InvalidOperationException(
+                "Tail-aligned OTLP logging requires services.AddTailAlignedLogBuffering() on the same IServiceCollection (registers TraceLogCoordinationHub and TailAlignedLogBufferOptions). Call it before AddOpenTelemetry().",
+                ex);
+        }
 
         var exporterOptions = new OtlpExporterOptions();
         var processorOptions = new LogRecordExportProcessorOptions();
@@ -83,7 +96,7 @@ public static class ServiceCollectionExtensions
         var timeoutMs = exporterOptions.TimeoutMilliseconds;
         exporterOptions.HttpClientFactory = () =>
         {
-            var client = httpClientFactory.CreateClient("OtlpLogExporter");
+            var client = httpClientFactory.CreateClient(OtelTailLogsHttpClients.OtlpLogExporter);
             client.Timeout = TimeSpan.FromMilliseconds(timeoutMs);
             return client;
         };

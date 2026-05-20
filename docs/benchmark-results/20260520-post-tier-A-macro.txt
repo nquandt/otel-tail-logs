@@ -1,0 +1,25 @@
+# After Tier A (shared-pool closed delegate + SpanEnded + HeavyBufferFlush), 2026-05-20
+scenario=tail threads=8 totalLogs=500000 export=noop-batch
+elapsedMs=857 logsPerSec=583258
+allocatedBytesTotal≈433,601,368 bytesPerLog≈867.2
+gcCollections gen0=52 gen1=1 gen2=0
+
+scenario=baseline threads=8 totalLogs=500000 export=noop-batch
+elapsedMs=284 logsPerSec=1757986
+allocatedBytesTotal≈360,494,144 bytesPerLog≈721.0
+gcCollections gen0=43 gen1=1 gen2=0
+
+scenario=tail threads=8 totalLogs=8000000 export=noop-batch
+elapsedMs=6445 logsPerSec=1241154
+allocatedBytesTotal≈6,329,721,584 bytesPerLog≈791.2
+gcCollections gen0=763 gen1=1 gen2=0
+
+scenario=baseline threads=8 totalLogs=8000000 export=noop-batch
+elapsedMs=2331 logsPerSec=3431325
+allocatedBytesTotal≈4,897,907,984 bytesPerLog≈612.2
+gcCollections gen0=593 gen1=1 gen2=0
+
+Micro (Copy path unchanged vs pre-Tier-A):
+ dotnet run -c Release -- --job short --filter "*LogRecordCopyBenchmarks*"
+ CopyLogRecord: ~27 ns/op, Allocated ~288 B/op
+

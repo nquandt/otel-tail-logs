@@ -40,6 +40,54 @@ public sealed class TailAlignedLogBufferProcessorTests
     }
 
     [Fact]
+    public void HeavyBufferFlush_signal_includes_drained_record_count_after_force_flush()
+    {
+        var hub = new TraceLogCoordinationHub();
+        var exporter = new ListExporter();
+        TailAlignedBufferSignal? seen = null;
+        var opts = new TailAlignedLogBufferOptions
+        {
+            OnSignal = s =>
+            {
+                if (s.Kind == TailAlignedBufferSignalKind.HeavyBufferFlush)
+                {
+                    seen = s;
+                }
+            },
+        };
+
+        using var inner = new SimpleLogRecordExportProcessor(exporter);
+        using var buffer = new TailAlignedLogBufferProcessor(inner, hub, opts);
+        using var listen = CreateListener();
+
+        using var factory = LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
+        {
+            o.IncludeFormattedMessage = true;
+            o.ParseStateValues = true;
+            o.AddProcessor(buffer);
+        }));
+
+        var src = new ActivitySource("TailAlignedTests");
+        var log = factory.CreateLogger("c");
+
+        Activity? act;
+        using (act = src.StartActivity("hold"))
+        {
+            log.LogInformation("pending flush");
+            Assert.Empty(exporter.Items);
+        }
+
+        Assert.Empty(exporter.Items);
+        Assert.True(buffer.ForceFlush(int.MaxValue), "buffer force-flush succeeds");
+        Assert.Single(exporter.Items);
+        Assert.Equal("pending flush", exporter.Items[0].Body);
+
+        Assert.NotNull(seen);
+        Assert.Equal(TailAlignedBufferSignalKind.HeavyBufferFlush, seen.Value.Kind);
+        Assert.Equal(1, seen.Value.Depth);
+    }
+
+    [Fact]
     public void Global_capacity_flushes_oldest_first()
     {
         var options = new TailAlignedLogBufferOptions

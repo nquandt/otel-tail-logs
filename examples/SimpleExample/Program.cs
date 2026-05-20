@@ -16,9 +16,8 @@ using SimpleExample;
 // TailSamplingActivityProcessor (tail errors → Recorded, span-end → TraceLogCoordinationHub).
 // Metrics / traces use AddOtlpExporter to /v1/metrics and /v1/traces.
 //
-// Logs: CreateTailAlignedOtlpLogProcessor wraps OtlpLogExporter — do NOT add a second
-// AddOtlpExporter for logging. Buffered logs flush on span end with TraceFlags aligned
-// to the same tail decisions as traces.
+// Logs: add AddTailAlignedOtlpExporter on the WithLogging *first* delegate (LoggerProviderBuilder).
+// Do not add a second AddOtlpExporter for logging.
 // -----------------------------------------------------------------------------
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -32,12 +31,10 @@ var samplingOptions = new SamplingOptions
     SamplingPercent = GetHeadSamplePercent(),
 };
 
-builder.Services.AddTailAlignedLogBuffering(o =>
-{
-    // Optional: tune TailAlignedLogBufferOptions (e.g. MaxBufferedRecords) for heavier log volume.
-    _ = o;
-});
+// Hub + buffer options (required for AddTailAlignedOtlpExporter and AddTailSampling).
+builder.Services.AddTailAlignedLogBuffering();
 
+// ILogger: console for local visibility; OpenTelemetry adds the OTLP path below.
 builder.Services.AddLogging(o =>
 {
     o.ClearProviders();
@@ -46,20 +43,19 @@ builder.Services.AddLogging(o =>
 
 builder.Services.AddHttpClient("OtlpTraceExporter");
 builder.Services.AddHttpClient("OtlpMetricExporter");
-builder.Services.AddHttpClient("OtlpLogExporter");
+builder.Services.AddHttpClient(OtelTailLogsHttpClients.OtlpLogExporter);
 
 builder.Services.AddOpenTelemetry()
     .ConfigureResource(r => r.AddService(serviceName))
-    .WithLogging(logging =>
+    .WithLogging(
+        logging =>
         {
-            logging.AddProcessor(sp => ServiceCollectionExtensions.CreateTailAlignedOtlpLogProcessor(
-                sp,
-                (e, p) =>
-                {
-                    e.Endpoint = new Uri($"{otlpBase}/v1/logs");
-                    e.Protocol = OtlpExportProtocol.HttpProtobuf;
-                    // Optional: p.BatchExportProcessorOptions, p.ExportProcessorType — same as standalone AddOtlpExporter.
-                }));
+            logging.AddTailAlignedOtlpExporter((e, p) =>
+            {
+                e.Endpoint = OtlpUri(otlpBase, "v1/logs");
+                e.Protocol = OtlpExportProtocol.HttpProtobuf;
+                // Optional: p.BatchExportProcessorOptions, p.ExportProcessorType — same as AddOtlpExporter.
+            });
         },
         loggerOptions =>
         {
@@ -69,13 +65,12 @@ builder.Services.AddOpenTelemetry()
         })
     .WithTracing(tracing =>
     {
-        // Hybrid tail sampling + hub (pairs with tail-aligned log buffer above).
         tracing.AddTailSampling(samplingOptions);
         tracing
             .AddSource(TelemetryLoopService.ActivitySourceName)
             .AddOtlpExporter(o =>
             {
-                o.Endpoint = new Uri($"{otlpBase}/v1/traces");
+                o.Endpoint = OtlpUri(otlpBase, "v1/traces");
                 o.Protocol = OtlpExportProtocol.HttpProtobuf;
             });
     })
@@ -86,7 +81,7 @@ builder.Services.AddOpenTelemetry()
             .AddRuntimeInstrumentation()
             .AddOtlpExporter(o =>
             {
-                o.Endpoint = new Uri($"{otlpBase}/v1/metrics");
+                o.Endpoint = OtlpUri(otlpBase, "v1/metrics");
                 o.Protocol = OtlpExportProtocol.HttpProtobuf;
             });
     });
@@ -97,6 +92,9 @@ builder.Services.AddHostedService<TelemetryLoopService>();
 await builder.Build().RunAsync();
 
 const double DefaultHeadSamplePercent = 50.0;
+
+static Uri OtlpUri(string baseTrimmed, string relativePath)
+    => new($"{baseTrimmed.TrimEnd('/')}/{relativePath.TrimStart('/')}");
 
 static double GetHeadSamplePercent()
 {

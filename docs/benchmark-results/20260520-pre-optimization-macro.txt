@@ -1,0 +1,29 @@
+# Macro harness baseline (before Tier A optimizations)
+# Generated: 2026-05-20
+# Command: dotnet run -c Release (OtelTailLogs.Benchmarks)
+# Hardware: reproducible locally; apples-to-apples = same machine + same flags.
+
+## 500k logs, threads=8, --export noop --gc-start
+
+scenario=tail threads=8 totalLogs=500000 export=noop-batch
+elapsedMs=710 logsPerSec=703760
+allocatedBytesTotal≈489,074,232 bytesPerLog≈978.1
+gcCollections gen0=58 gen1=1 gen2=0
+
+scenario=baseline threads=8 totalLogs=500000 export=noop-batch
+elapsedMs=286 logsPerSec=1745720
+allocatedBytesTotal≈360,498,384 bytesPerLog≈721.0
+gcCollections gen0=43 gen1=1 gen2=0
+
+## 8M logs, threads=8, --export noop --gc-start
+
+scenario=tail threads=8 totalLogs=8000000 export=noop-batch
+elapsedMs=5975 logsPerSec=1338793
+allocatedBytesTotal≈6,974,870,400 bytesPerLog≈871.9
+gcCollections gen0=840 gen1=1 gen2=0
+
+scenario=baseline threads=8 totalLogs=8000000 export=noop-batch
+elapsedMs=2292 logsPerSec=3489298
+allocatedBytesTotal≈4,898,019,368 bytesPerLog≈612.3
+gcCollections gen0=593 gen1=1 gen2=0
+

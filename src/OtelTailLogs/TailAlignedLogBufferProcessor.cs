@@ -7,8 +7,11 @@ using OtelTailLogs.Internal;
 namespace OtelTailLogs;
 
 /// <summary>
-/// Buffers correlated logs until matching span-end notifications arrive, then forwards copies to an inner processor (typically <see cref="BatchLogRecordExportProcessor"/>).
-/// Logs without trace context are forwarded immediately. Never retains the live <see cref="LogRecord"/> from <see cref="OnEnd(LogRecord)"/>.
+/// Buffers correlated logs until matching span-end notifications arrive, then forwards to an inner processor (typically <see cref="BatchLogRecordExportProcessor"/>).
+/// Logs without trace context are forwarded immediately.
+/// When the inner processor is a batch exporter and the logger uses the SDK shared <see cref="LogRecord"/> pool,
+/// buffered entries retain the live pooled instance (via refcount) instead of calling <see cref="LogRecordCopyHelper.Copy(OpenTelemetry.Logs.LogRecord)"/>.
+/// Otherwise falls back to a full copy for correctness (e.g. thread-static pool with <see cref="SimpleLogRecordExportProcessor"/>).
 /// </summary>
 public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 {
@@ -16,12 +19,13 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
     private readonly TraceLogCoordinationHub _hub;
     private readonly TailAlignedLogBufferOptions _options;
     private readonly object _gate = new();
-    private readonly LinkedList<BufferedEntry> _queue = new();
-    private readonly Dictionary<ActivityTraceId, int> _perTraceCounts = new();
+    private readonly LinkedList<BufferedEntry> _globalQueue = new();
+    private readonly Dictionary<ActivityTraceId, TraceChain> _byTrace = new();
     private readonly Timer? _ttlTimer;
 
     private bool _disposed;
-    private int _distinctTraces;
+    private BaseProvider? _innerParentForwarded;
+    private bool _loggerProviderCoercedForSharedPool;
 
     public TailAlignedLogBufferProcessor(
         BaseProcessor<LogRecord> innerProcessor,
@@ -32,7 +36,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         _hub = hub ?? throw new ArgumentNullException(nameof(hub));
         _options = options ?? throw new ArgumentNullException(nameof(options));
 
-        _hub.ActivityEnded += OnActivityEnded;
+        _hub.SpanEnded += OnSpanEnded;
 
         if (_options.MaxRecordAge > TimeSpan.Zero && _options.TtlSweepInterval > TimeSpan.Zero)
         {
@@ -43,7 +47,8 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 
     public override void OnEnd(LogRecord data)
     {
-        EnsureInnerParent(data);
+        EnsureLoggerProviderUsesSharedPoolWhenInnerIsBatch();
+        EnsureInnerParentForwardedOnce();
 
         if (!HasTraceContext(data))
         {
@@ -51,16 +56,26 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        LogRecord copy;
-        try
+        LogRecord record;
+        bool retainedLiveFromSharedPool;
+        if (LogRecordSharedPoolReflectionHelper.TryRetainLiveForTailBuffer(data, out record))
         {
-            copy = LogRecordCopyHelper.Copy(data);
+            retainedLiveFromSharedPool = true;
         }
-        catch (Exception)
+        else
         {
-            EmitSignal(TailAlignedBufferSignalKind.BypassCopyFailed);
-            _inner.OnEnd(data);
-            return;
+            try
+            {
+                record = LogRecordCopyHelper.Copy(data);
+            }
+            catch (Exception)
+            {
+                EmitSignal(TailAlignedBufferSignalKind.BypassCopyFailed);
+                _inner.OnEnd(data);
+                return;
+            }
+
+            retainedLiveFromSharedPool = false;
         }
 
         var activity = Activity.Current;
@@ -71,7 +86,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 
         lock (_gate)
         {
-            EnqueueCore(traceId, emitSpanId, parentSpanId, copy, now);
+            EnqueueCore(traceId, emitSpanId, parentSpanId, record, retainedLiveFromSharedPool, now);
             EnforceGlobalCapacityUnlocked();
             EnforcePerTraceCapUnlocked(traceId);
             EnforceDistinctTraceCapUnlocked();
@@ -80,13 +95,13 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 
     protected override bool OnForceFlush(int timeoutMilliseconds)
     {
-        FlushAllPendingToInner();
+        NotifyHeavyDrainIfNeeded(FlushAllPendingToInner());
         return _inner.ForceFlush(timeoutMilliseconds);
     }
 
     protected override bool OnShutdown(int timeoutMilliseconds)
     {
-        FlushAllPendingToInner();
+        NotifyHeavyDrainIfNeeded(FlushAllPendingToInner());
         return _inner.Shutdown(timeoutMilliseconds);
     }
 
@@ -100,8 +115,8 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         if (disposing)
         {
             _ttlTimer?.Dispose();
-            _hub.ActivityEnded -= OnActivityEnded;
-            FlushAllPendingToInner();
+            _hub.SpanEnded -= OnSpanEnded;
+            NotifyHeavyDrainIfNeeded(FlushAllPendingToInner());
             _inner.Dispose();
         }
 
@@ -109,22 +124,30 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         base.Dispose(disposing);
     }
 
-    private void OnActivityEnded(object? sender, ActivitySpanEndedEventArgs e)
+    private void OnSpanEnded(ActivitySpanEnded ended)
     {
-        var ended = e.Detail;
         lock (_gate)
         {
-            for (var node = _queue.First; node != null;)
+            if (!_byTrace.TryGetValue(ended.TraceId, out var chain) || chain.Head is null)
             {
-                var next = node.Next;
-                if (ShouldFlush(node.Value, ended))
+                return;
+            }
+
+            for (var entry = chain.Head; entry is not null;)
+            {
+                var next = entry.NextInTrace;
+                if (ShouldFlush(entry, ended))
                 {
-                    PatchAndExportToInner(node.Value, ended);
-                    _queue.Remove(node);
-                    DecrementTraceCount(node.Value.TraceId);
+                    entry.Record.TraceFlags = ended.TraceFlags;
+                    ForwardBufferedToInnerUnlocked(entry);
+                    DetachEntryUnlocked(entry);
+                    if (!_byTrace.TryGetValue(ended.TraceId, out chain) || chain.Head is null)
+                    {
+                        break;
+                    }
                 }
 
-                node = next;
+                entry = next;
             }
         }
     }
@@ -145,14 +168,14 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 
         lock (_gate)
         {
-            for (var node = _queue.First; node != null;)
+            for (var node = _globalQueue.First; node != null;)
             {
                 var next = node.Next;
-                if (now - node.Value.EnqueuedUtc >= maxAge)
+                var entry = node.Value;
+                if (now - entry.EnqueuedUtc >= maxAge)
                 {
-                    _inner.OnEnd(node.Value.Copy);
-                    _queue.Remove(node);
-                    DecrementTraceCount(node.Value.TraceId);
+                    ForwardBufferedToInnerUnlocked(entry);
+                    DetachEntryUnlocked(entry);
                     EmitSignalUnlocked(TailAlignedBufferSignalKind.EarlyFlushForTtl);
                 }
 
@@ -164,11 +187,30 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
     private bool HasTraceContext(LogRecord data)
         => data.TraceId != default;
 
-    private void EnsureInnerParent(LogRecord _)
+    /// <summary>OpenTelemetry sets the parent provider once; forwarding repeatedly invokes reflection on every log.</summary>
+    private void EnsureInnerParentForwardedOnce()
     {
-        if (ParentProvider is not null)
+        var p = ParentProvider;
+        if (p is null)
         {
-            ProcessorParentProvider.ForwardTo(_inner, ParentProvider);
+            return;
+        }
+
+        if (ReferenceEquals(_innerParentForwarded, p))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            p = ParentProvider;
+            if (p is null || ReferenceEquals(_innerParentForwarded, p))
+            {
+                return;
+            }
+
+            ProcessorParentProvider.ForwardTo(_inner, p);
+            _innerParentForwarded = p;
         }
     }
 
@@ -187,47 +229,86 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         };
     }
 
-    private void PatchAndExportToInner(BufferedEntry entry, ActivitySpanEnded ended)
-    {
-        entry.Copy.TraceFlags = ended.TraceFlags;
-        _inner.OnEnd(entry.Copy);
-    }
-
     private void EnqueueCore(
         ActivityTraceId traceId,
         ActivitySpanId emitSpanId,
         ActivitySpanId parentSpanId,
-        LogRecord copy,
+        LogRecord record,
+        bool retainedLiveFromSharedPool,
         DateTime enqueuedUtc)
     {
-        if (!_perTraceCounts.TryGetValue(traceId, out var tc))
+        var entry = new BufferedEntry
         {
-            _perTraceCounts[traceId] = 1;
-            _distinctTraces++;
+            TraceId = traceId,
+            EmitSpanId = emitSpanId,
+            ParentSpanId = parentSpanId,
+            Record = record,
+            RetainedLiveFromSharedPool = retainedLiveFromSharedPool,
+            EnqueuedUtc = enqueuedUtc,
+        };
+
+        var node = _globalQueue.AddLast(entry);
+        entry.GlobalNode = node;
+
+        if (!_byTrace.TryGetValue(traceId, out var chain))
+        {
+            chain = new TraceChain { Head = entry, Tail = entry, Count = 1 };
+            _byTrace[traceId] = chain;
         }
         else
         {
-            _perTraceCounts[traceId] = tc + 1;
+            chain.Tail!.NextInTrace = entry;
+            entry.PrevInTrace = chain.Tail;
+            chain.Tail = entry;
+            chain.Count++;
+            _byTrace[traceId] = chain;
         }
-
-        _queue.AddLast(new BufferedEntry(traceId, emitSpanId, parentSpanId, copy, enqueuedUtc));
     }
 
-    private void DecrementTraceCount(ActivityTraceId traceId)
+    /// <summary>Removes <paramref name="entry"/> from the global FIFO queue and per-trace chain (under <see cref="_gate"/>). Does not export.</summary>
+    private void DetachEntryUnlocked(BufferedEntry entry)
     {
-        if (!_perTraceCounts.TryGetValue(traceId, out var c))
+        var node = entry.GlobalNode;
+        if (node is not null)
+        {
+            _globalQueue.Remove(node);
+            entry.GlobalNode = null;
+        }
+
+        if (!_byTrace.TryGetValue(entry.TraceId, out var chain))
         {
             return;
         }
 
-        if (c <= 1)
+        if (entry.PrevInTrace is not null)
         {
-            _perTraceCounts.Remove(traceId);
-            _distinctTraces--;
+            entry.PrevInTrace.NextInTrace = entry.NextInTrace;
         }
         else
         {
-            _perTraceCounts[traceId] = c - 1;
+            chain.Head = entry.NextInTrace;
+        }
+
+        if (entry.NextInTrace is not null)
+        {
+            entry.NextInTrace.PrevInTrace = entry.PrevInTrace;
+        }
+        else
+        {
+            chain.Tail = entry.PrevInTrace;
+        }
+
+        chain.Count--;
+        entry.PrevInTrace = null;
+        entry.NextInTrace = null;
+
+        if (chain.Count <= 0 || chain.Head is null)
+        {
+            _byTrace.Remove(entry.TraceId);
+        }
+        else
+        {
+            _byTrace[entry.TraceId] = chain;
         }
     }
 
@@ -239,11 +320,10 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        while (_queue.Count >= max && _queue.First is { } first)
+        while (_globalQueue.Count >= max && _globalQueue.First is { Value: { } head })
         {
-            _inner.OnEnd(first.Value.Copy);
-            _queue.RemoveFirst();
-            DecrementTraceCount(first.Value.TraceId);
+            ForwardBufferedToInnerUnlocked(head);
+            DetachEntryUnlocked(head);
             EmitSignalUnlocked(TailAlignedBufferSignalKind.EarlyFlushForCapacity);
         }
     }
@@ -256,9 +336,9 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        while (_perTraceCounts.GetValueOrDefault(traceId) > max)
+        while (_byTrace.TryGetValue(traceId, out var chain) && chain.Count > max)
         {
-            if (!RemoveOldestForTrace(traceId))
+            if (!RemoveOldestForTraceUnlocked(traceId))
             {
                 break;
             }
@@ -267,18 +347,18 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         }
     }
 
-    private bool RemoveOldestForTrace(ActivityTraceId traceId)
+    private bool RemoveOldestForTraceUnlocked(ActivityTraceId traceId)
     {
-        for (var node = _queue.First; node != null; node = node.Next)
+        for (var node = _globalQueue.First; node != null; node = node.Next)
         {
-            if (node.Value.TraceId != traceId)
+            var entry = node.Value;
+            if (entry.TraceId != traceId)
             {
                 continue;
             }
 
-            _inner.OnEnd(node.Value.Copy);
-            _queue.Remove(node);
-            DecrementTraceCount(traceId);
+            ForwardBufferedToInnerUnlocked(entry);
+            DetachEntryUnlocked(entry);
             return true;
         }
 
@@ -293,26 +373,40 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        while (_distinctTraces > max && _queue.First is { } first)
+        while (_byTrace.Count > max && _globalQueue.First is { Value: { } head })
         {
-            _inner.OnEnd(first.Value.Copy);
-            _queue.RemoveFirst();
-            DecrementTraceCount(first.Value.TraceId);
+            ForwardBufferedToInnerUnlocked(head);
+            DetachEntryUnlocked(head);
             EmitSignalUnlocked(TailAlignedBufferSignalKind.EarlyFlushForDistinctTracesCap);
         }
     }
 
-    private void FlushAllPendingToInner()
+    private int FlushAllPendingToInner()
     {
+        var flushed = 0;
         lock (_gate)
         {
-            while (_queue.First is { } first)
+            while (_globalQueue.First is { Value: { } head })
             {
-                _inner.OnEnd(first.Value.Copy);
-                _queue.RemoveFirst();
-                DecrementTraceCount(first.Value.TraceId);
+                ForwardBufferedToInnerUnlocked(head);
+                DetachEntryUnlocked(head);
+                flushed++;
             }
         }
+
+        return flushed;
+    }
+
+    /// <summary>Emitted after a full synchronous drain initiated from force-flush/shutdown/dispose (<see cref="TailAlignedBufferSignalKind.HeavyBufferFlush"/>); <see cref="TailAlignedBufferSignal.Depth"/> is records flushed.</summary>
+    private void NotifyHeavyDrainIfNeeded(int flushedRecords)
+    {
+        var cb = _options.OnSignal;
+        if (cb is null || flushedRecords <= 0)
+        {
+            return;
+        }
+
+        cb(new TailAlignedBufferSignal { Kind = TailAlignedBufferSignalKind.HeavyBufferFlush, Depth = flushedRecords });
     }
 
     private void EmitSignal(TailAlignedBufferSignalKind kind)
@@ -326,7 +420,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         int depth;
         lock (_gate)
         {
-            depth = _queue.Count;
+            depth = _globalQueue.Count;
         }
 
         cb(new TailAlignedBufferSignal { Kind = kind, Depth = depth });
@@ -340,13 +434,62 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        cb(new TailAlignedBufferSignal { Kind = kind, Depth = _queue.Count });
+        cb(new TailAlignedBufferSignal { Kind = kind, Depth = _globalQueue.Count });
     }
 
-    private sealed record BufferedEntry(
-        ActivityTraceId TraceId,
-        ActivitySpanId EmitSpanId,
-        ActivitySpanId ParentSpanId,
-        LogRecord Copy,
-        DateTime EnqueuedUtc);
+    /// <summary>Mimics <see cref="LoggerSdk"/> returning the record after the inner batch raises refcount.</summary>
+    private void ForwardBufferedToInnerUnlocked(BufferedEntry entry)
+    {
+        _inner.OnEnd(entry.Record);
+        if (entry.RetainedLiveFromSharedPool)
+        {
+            LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(entry.Record);
+        }
+    }
+
+    /// <summary>Forces shared <see cref="LogRecord"/> rentals when this buffer wraps batch export (SDK only auto-switches pool for top-level batch).</summary>
+    private void EnsureLoggerProviderUsesSharedPoolWhenInnerIsBatch()
+    {
+        if (_loggerProviderCoercedForSharedPool || _inner is not BatchLogRecordExportProcessor)
+        {
+            return;
+        }
+
+        var p = ParentProvider;
+        if (p is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (_loggerProviderCoercedForSharedPool)
+            {
+                return;
+            }
+
+            LogRecordSharedPoolReflectionHelper.TryCoerceLoggerProviderToSharedLogRecordPool(p);
+            _loggerProviderCoercedForSharedPool = true;
+        }
+    }
+
+    private struct TraceChain
+    {
+        public BufferedEntry? Head;
+        public BufferedEntry? Tail;
+        public int Count;
+    }
+
+    private sealed class BufferedEntry
+    {
+        public required ActivityTraceId TraceId;
+        public required ActivitySpanId EmitSpanId;
+        public required ActivitySpanId ParentSpanId;
+        public required LogRecord Record;
+        public bool RetainedLiveFromSharedPool;
+        public required DateTime EnqueuedUtc;
+        public LinkedListNode<BufferedEntry>? GlobalNode;
+        public BufferedEntry? PrevInTrace;
+        public BufferedEntry? NextInTrace;
+    }
 }

@@ -9,7 +9,31 @@ namespace OtelTailLogs;
 public sealed class TraceLogCoordinationHub
 {
     private readonly object _sync = new();
+    private Action<ActivitySpanEnded>? _spanEnded;
     private EventHandler<ActivitySpanEndedEventArgs>? _activityEnded;
+
+    /// <summary>
+    /// Zero-allocation path: synchronous callbacks receive <see cref="ActivitySpanEnded"/> by value (no <see cref="ActivitySpanEndedEventArgs"/> heap object).
+    /// Prefer this for hot-span-end observers such as <see cref="TailAlignedLogBufferProcessor"/>.
+    /// </summary>
+    public event Action<ActivitySpanEnded>? SpanEnded
+    {
+        add
+        {
+            lock (_sync)
+            {
+                _spanEnded += value;
+            }
+        }
+
+        remove
+        {
+            lock (_sync)
+            {
+                _spanEnded -= value;
+            }
+        }
+    }
 
     public event EventHandler<ActivitySpanEndedEventArgs>? ActivityEnded
     {
@@ -42,16 +66,18 @@ public sealed class TraceLogCoordinationHub
             activity.ActivityTraceFlags);
 
         EventHandler<ActivitySpanEndedEventArgs>? handler;
+        Action<ActivitySpanEnded>? compact;
         lock (_sync)
         {
+            compact = _spanEnded;
             handler = _activityEnded;
         }
 
-        if (handler is null)
-        {
-            return;
-        }
+        compact?.Invoke(detail);
 
-        handler.Invoke(this, new ActivitySpanEndedEventArgs { Detail = detail });
+        if (handler is not null)
+        {
+            handler.Invoke(this, new ActivitySpanEndedEventArgs { Detail = detail });
+        }
     }
 }

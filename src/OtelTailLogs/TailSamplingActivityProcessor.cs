@@ -26,23 +26,8 @@ public sealed class TailSamplingActivityProcessor : BaseProcessor<Activity>
 
         if (!activity.Recorded)
         {
-            var isError = false;
-
-            if (activity.Status == ActivityStatusCode.Error)
-            {
-                isError = true;
-            }
-            else
-            {
-                foreach (var tag in activity.EnumerateTagObjects())
-                {
-                    if (tag.Key == _statusTagName && string.Equals(tag.Value?.ToString(), "ERROR", StringComparison.Ordinal))
-                    {
-                        isError = true;
-                        break;
-                    }
-                }
-            }
+            var isError = activity.Status == ActivityStatusCode.Error
+                || string.Equals(activity.GetTagItem(_statusTagName)?.ToString(), "ERROR", StringComparison.Ordinal);
 
             if (isError)
             {
