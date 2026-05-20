@@ -63,5 +63,5 @@ git diff checkpoint/pre-tier-b-optimizations..HEAD -- src/OtelTailLogs/
 - Prefer **minimal, reviewable diffs**; match existing style (nullable, naming, processor patterns).
 - **Do not** widen public API surface without README / XML doc updates when behavior is consumer-visible.
 - **Tier B** optimizations (striped locks / queue redesign): require **stress + `dotnet test` + harness** deltas; beware **deadlocks** mixing global FIFO with per-trace structures.
-- **Tier B warmup (started):** `TailAlignedLogBufferProcessor` reuses a capped stack of pooled **`BufferedEntry`** shells (still allocates **`LinkedListNode`** until B2 progresses).
+- **Tier B warmup (started):** `TailAlignedLogBufferProcessor` pooled **`BufferedEntry`** shells (`B2a`); **`B1a`** splits **`_initializationLock`** vs **`_bufferLock`**. Full striping (**`B1b`**) deferred (global FIFO + eviction invariants).
 - **Commits:** Only when the user asks (this file documents tags; tagging may accompany an explicit checkpoint commit).

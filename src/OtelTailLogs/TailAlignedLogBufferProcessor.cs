@@ -10,15 +10,24 @@ namespace OtelTailLogs;
 /// Buffers correlated logs until matching span-end notifications arrive, then forwards to an inner processor (typically <see cref="BatchLogRecordExportProcessor"/>).
 /// Logs without trace context are forwarded immediately.
 /// When the inner processor is a batch exporter and the logger uses the SDK shared <see cref="LogRecord"/> pool,
-/// buffered entries retain the live pooled instance (via refcount) instead of calling <see cref="LogRecordCopyHelper.Copy(OpenTelemetry.Logs.LogRecord)"/>.
+/// buffered logs retain the live pooled instance (via refcount) instead of calling <see cref="LogRecordCopyHelper.Copy(OpenTelemetry.Logs.LogRecord)"/>.
 /// Otherwise falls back to a full copy for correctness (e.g. thread-static pool with <see cref="SimpleLogRecordExportProcessor"/>).
 /// </summary>
+/// <remarks>
+/// Locking: <see cref="_bufferLock"/> guards the FIFO + trace chains + entry pool. Parent/provider reflection uses
+/// <see cref="_initializationLock"/> — never acquired while holding <see cref="_bufferLock"/>.
+/// </remarks>
 public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 {
     private readonly BaseProcessor<LogRecord> _inner;
     private readonly TraceLogCoordinationHub _hub;
     private readonly TailAlignedLogBufferOptions _options;
-    private readonly object _gate = new();
+
+    /// <summary>Protects buffer graph: global FIFO, trace chains, entry pool.</summary>
+    private readonly object _bufferLock = new();
+
+    /// <summary>Parent provider forward + shared pool coercion (never take while holding <see cref="_bufferLock"/>).</summary>
+    private readonly object _initializationLock = new();
     private readonly Stack<BufferedEntry> _bufferedEntryPool = new();
     private readonly int _bufferedEntryPoolCapacity;
     private readonly LinkedList<BufferedEntry> _globalQueue = new();
@@ -90,7 +99,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         var traceId = data.TraceId;
         var now = DateTime.UtcNow;
 
-        lock (_gate)
+        lock (_bufferLock)
         {
             EnqueueCore(traceId, emitSpanId, parentSpanId, record, retainedLiveFromSharedPool, now);
             EnforceGlobalCapacityUnlocked();
@@ -132,7 +141,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 
     private void OnSpanEnded(ActivitySpanEnded ended)
     {
-        lock (_gate)
+        lock (_bufferLock)
         {
             if (!_byTrace.TryGetValue(ended.TraceId, out var chain) || chain.Head is null)
             {
@@ -173,7 +182,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        lock (_gate)
+        lock (_bufferLock)
         {
             for (var node = _globalQueue.First; node != null;)
             {
@@ -208,7 +217,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        lock (_gate)
+        lock (_initializationLock)
         {
             p = ParentProvider;
             if (p is null || ReferenceEquals(_innerParentForwarded, p))
@@ -271,7 +280,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         }
     }
 
-    /// <summary>Removes <paramref name="entry"/> from the global FIFO queue and per-trace chain (under <see cref="_gate"/>). Does not export.</summary>
+    /// <summary>Removes <paramref name="entry"/> from the global FIFO queue and per-trace chain (under <see cref="_bufferLock"/>). Does not export.</summary>
     private void DetachEntryUnlocked(BufferedEntry entry)
     {
         var node = entry.GlobalNode;
@@ -413,7 +422,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
     private int FlushAllPendingToInner()
     {
         var flushed = 0;
-        lock (_gate)
+        lock (_bufferLock)
         {
             while (_globalQueue.First is { Value: { } head })
             {
@@ -447,7 +456,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         }
 
         int depth;
-        lock (_gate)
+        lock (_bufferLock)
         {
             depth = _globalQueue.Count;
         }
@@ -491,7 +500,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        lock (_gate)
+        lock (_initializationLock)
         {
             if (_loggerProviderCoercedForSharedPool)
             {

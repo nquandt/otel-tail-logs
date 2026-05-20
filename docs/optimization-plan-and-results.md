@@ -14,7 +14,8 @@ Use this checklist as implementation proceeds; rerun benchmarks after each subst
 
 ### Tier B — scalability _(in progress — see commits after `checkpoint/pre-tier-b-optimizations`)_
 
-- [ ] **B1.** Stripe or partition locking by trace id hash; define strict lock ordering to avoid deadlocks.
+- [x] **B1a.** Split **initialization** lock (parent forward + logger shared-pool coercion) from **`_bufferLock`** — span-end / TTL / enqueue no longer contend on reflection/coercion (**`Ensure*`** remains on every **`OnEnd`**, **including** immediate pass-through, so inner export wiring stays consistent).
+- [ ] **B1b.** Shard / partition **`_bufferLock`** workloads (risky: FIFO + eviction invariants · needs design spike).
 - [x] **B2a.** ~~Replace `LinkedList<BufferedEntry>` + per-node allocation~~ **Deferred.** Instead: pool idle **`BufferedEntry`** instances bounded by capped stack (reuse under `_gate`; **`LinkedListNode` still allocates**).
 - [ ] **B3.** Optionally decouple producers from flush work (channel / dedicated drain thread).
 
