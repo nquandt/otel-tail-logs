@@ -12,10 +12,10 @@ Use this checklist as implementation proceeds; rerun benchmarks after each subst
 - [x] **A2.** `TraceLogCoordinationHub.SpanEnded`: `Action<ActivitySpanEnded>` multicast **before** `ActivityEnded`; `TailAlignedLogBufferProcessor` uses `SpanEnded` (no `ActivitySpanEndedEventArgs` allocation on the tail hot path).
 - [x] **A3.** `HeavyBufferFlush` emitted after draining all pending (`ForceFlush` / `Shutdown` / `Dispose`); `TailAlignedBufferSignal.Depth` = records flushed.
 
-### Tier B — scalability _(not started)_
+### Tier B — scalability _(in progress — see commits after `checkpoint/pre-tier-b-optimizations`)_
 
 - [ ] **B1.** Stripe or partition locking by trace id hash; define strict lock ordering to avoid deadlocks.
-- [ ] **B2.** Replace `LinkedList<BufferedEntry>` + per-node allocation with pooled ring/free-list or segmented queues.
+- [x] **B2a.** ~~Replace `LinkedList<BufferedEntry>` + per-node allocation~~ **Deferred.** Instead: pool idle **`BufferedEntry`** instances bounded by capped stack (reuse under `_gate`; **`LinkedListNode` still allocates**).
 - [ ] **B3.** Optionally decouple producers from flush work (channel / dedicated drain thread).
 
 ### Tier C — ecosystem / documentation _(not started)_

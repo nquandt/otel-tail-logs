@@ -19,6 +19,8 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
     private readonly TraceLogCoordinationHub _hub;
     private readonly TailAlignedLogBufferOptions _options;
     private readonly object _gate = new();
+    private readonly Stack<BufferedEntry> _bufferedEntryPool = new();
+    private readonly int _bufferedEntryPoolCapacity;
     private readonly LinkedList<BufferedEntry> _globalQueue = new();
     private readonly Dictionary<ActivityTraceId, TraceChain> _byTrace = new();
     private readonly Timer? _ttlTimer;
@@ -35,6 +37,10 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         _inner = innerProcessor ?? throw new ArgumentNullException(nameof(innerProcessor));
         _hub = hub ?? throw new ArgumentNullException(nameof(hub));
         _options = options ?? throw new ArgumentNullException(nameof(options));
+
+        _bufferedEntryPoolCapacity = _options.MaxBufferedRecords > 0
+            ? Math.Min(512, Math.Max(32, _options.MaxBufferedRecords))
+            : 512;
 
         _hub.SpanEnded += OnSpanEnded;
 
@@ -138,7 +144,8 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
                 var next = entry.NextInTrace;
                 if (ShouldFlush(entry, ended))
                 {
-                    entry.Record.TraceFlags = ended.TraceFlags;
+                    (entry.Record ?? throw new InvalidOperationException("Buffered entry missing record.")).TraceFlags =
+                        ended.TraceFlags;
                     ForwardBufferedToInnerUnlocked(entry);
                     DetachEntryUnlocked(entry);
                     if (!_byTrace.TryGetValue(ended.TraceId, out chain) || chain.Head is null)
@@ -237,15 +244,14 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         bool retainedLiveFromSharedPool,
         DateTime enqueuedUtc)
     {
-        var entry = new BufferedEntry
-        {
-            TraceId = traceId,
-            EmitSpanId = emitSpanId,
-            ParentSpanId = parentSpanId,
-            Record = record,
-            RetainedLiveFromSharedPool = retainedLiveFromSharedPool,
-            EnqueuedUtc = enqueuedUtc,
-        };
+        var entry = RentBufferedEntryUnlocked();
+        entry.TraceId = traceId;
+        entry.EmitSpanId = emitSpanId;
+        entry.ParentSpanId = parentSpanId;
+        entry.Record = record;
+        entry.RetainedLiveFromSharedPool = retainedLiveFromSharedPool;
+        entry.EnqueuedUtc = enqueuedUtc;
+        entry.GlobalNode = null;
 
         var node = _globalQueue.AddLast(entry);
         entry.GlobalNode = node;
@@ -277,6 +283,7 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 
         if (!_byTrace.TryGetValue(entry.TraceId, out var chain))
         {
+            ReturnBufferedEntryToPoolIfRoomUnlocked(entry);
             return;
         }
 
@@ -310,6 +317,28 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         {
             _byTrace[entry.TraceId] = chain;
         }
+
+        ReturnBufferedEntryToPoolIfRoomUnlocked(entry);
+    }
+
+    private BufferedEntry RentBufferedEntryUnlocked()
+    {
+        return _bufferedEntryPool.Count > 0 ? _bufferedEntryPool.Pop() : new BufferedEntry();
+    }
+
+    private void ReturnBufferedEntryToPoolIfRoomUnlocked(BufferedEntry entry)
+    {
+        if (_bufferedEntryPool.Count >= _bufferedEntryPoolCapacity)
+        {
+            return;
+        }
+
+        entry.Record = null;
+        entry.RetainedLiveFromSharedPool = false;
+        entry.GlobalNode = null;
+        entry.PrevInTrace = null;
+        entry.NextInTrace = null;
+        _bufferedEntryPool.Push(entry);
     }
 
     private void EnforceGlobalCapacityUnlocked()
@@ -440,10 +469,11 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
     /// <summary>Mimics <see cref="LoggerSdk"/> returning the record after the inner batch raises refcount.</summary>
     private void ForwardBufferedToInnerUnlocked(BufferedEntry entry)
     {
-        _inner.OnEnd(entry.Record);
+        var record = entry.Record ?? throw new InvalidOperationException("Buffered entry has no record to forward.");
+        _inner.OnEnd(record);
         if (entry.RetainedLiveFromSharedPool)
         {
-            LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(entry.Record);
+            LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(record);
         }
     }
 
@@ -480,16 +510,25 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         public int Count;
     }
 
+    /// <remarks>Pooled up to <see cref="_bufferedEntryPoolCapacity"/> idle instances to reduce buffering Gen0 churn.</remarks>
     private sealed class BufferedEntry
     {
-        public required ActivityTraceId TraceId;
-        public required ActivitySpanId EmitSpanId;
-        public required ActivitySpanId ParentSpanId;
-        public required LogRecord Record;
-        public bool RetainedLiveFromSharedPool;
-        public required DateTime EnqueuedUtc;
-        public LinkedListNode<BufferedEntry>? GlobalNode;
-        public BufferedEntry? PrevInTrace;
-        public BufferedEntry? NextInTrace;
+        public ActivityTraceId TraceId { get; set; }
+
+        public ActivitySpanId EmitSpanId { get; set; }
+
+        public ActivitySpanId ParentSpanId { get; set; }
+
+        public LogRecord? Record { get; set; }
+
+        public bool RetainedLiveFromSharedPool { get; set; }
+
+        public DateTime EnqueuedUtc { get; set; }
+
+        public LinkedListNode<BufferedEntry>? GlobalNode { get; set; }
+
+        public BufferedEntry? PrevInTrace { get; set; }
+
+        public BufferedEntry? NextInTrace { get; set; }
     }
 }
