@@ -86,6 +86,7 @@ Desktop.ini
 
 # Misc
 *.log
+BenchmarkDotNet.Artifacts/
 *.tmp
 *.temp
 *.swp

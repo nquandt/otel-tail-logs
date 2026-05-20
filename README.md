@@ -1,6 +1,41 @@
 # otel-tail-logs
 
-OpenTelemetry-focused workspace: shared code under `src/`, runnable samples under `examples/`.
+OpenTelemetry-focused workspace: **`src/OtelTailLogs`** (tail-aligned log buffering + trace coordination), **`examples/SimpleExample`**, **`tests`**, and a **stress harness** under **`benchmarks/`**.
+
+## Tail-aligned log buffering
+
+**Library:** [`src/OtelTailLogs`](src/OtelTailLogs)
+
+Span-correlated **`ILogger`** records are **buffered** (via reflected `LogRecord.Copy()`) until the matching **activity ends** and [`TailSamplingActivityProcessor`](src/OtelTailLogs/TailSamplingActivityProcessor.cs) notifies [`TraceLogCoordinationHub`](src/OtelTailLogs/TraceLogCoordinationHub.cs). Flushed copies get **`TraceFlags`** updated from the completed activity so exports line up with **hybrid tail sampling**. Logs **without** trace context (`TraceId == default`) pass through immediately.
+
+**Registration:**
+
+1. `builder.Services.AddTailAlignedLogBuffering()` — registers [`TraceLogCoordinationHub`](src/OtelTailLogs/TraceLogCoordinationHub.cs) and optional `IOptions<TailAlignedLogBufferOptions>`.
+2. `WithLogging` — **do not** add a separate `AddOtlpExporter` log processor; use a **single** processor that wraps OTLP batch export:
+
+   ```csharp
+   logging.AddProcessor(sp => ServiceCollectionExtensions.CreateTailAlignedOtlpLogProcessor(
+       sp,
+       (e, p) => { /* OtlpExporterOptions + LogRecordExportProcessorOptions */ }));
+   ```
+
+3. Resolve **`IHttpClientFactory`** by registering **`AddHttpClient("OtlpLogExporter")`**; the factory helper wires it for HttpProtobuf when available.
+
+4. Tracing: call **`AddTailSampling(samplingOptions)`** on the tracer builder. That registers the parent-based head sampler and the shipped **`TailSamplingActivityProcessor`**, which performs tail error promotion and pushes span completions into **`TraceLogCoordinationHub`** (required for tail-aligned logs). Advanced: use **`ApplyTailSamplingSampler`** only if you supply your own **`Activity`** processor that still calls **`TraceLogCoordinationHub.NotifyActivityEnded`**.
+
+See [`examples/SimpleExample/Program.cs`](examples/SimpleExample/Program.cs).
+
+### Memory, GC, and safety
+
+[`TailAlignedLogBufferOptions`](src/OtelTailLogs/TailAlignedLogBufferOptions.cs) defines **hard caps** (`MaxBufferedRecords`, `MaxBufferedLogsPerTrace`, `MaxDistinctPendingTraces`, `MaxRecordAge`, TTL sweep interval). When `MaxBufferedRecords` would be exceeded, **oldest buffered entries are flushed first** (FIFO) so new records can still be buffered. **Fail-open:** if `Copy()` fails, the **live** record is forwarded without buffering (no throw from `OnEnd`). Tune caps for your log volume so the buffer stays small and predictable.
+
+### Flush trigger
+
+[`TailAlignedFlushTrigger`](src/OtelTailLogs/TailAlignedLogBufferOptions.cs): **`OnEmitSpanEnd`** (default) releases logs whose emit-time span matches the ended span; **`OnParentSpanEnd`** releases logs whose captured parent span id matches the ended span.
+
+### Timestamps (event time vs flush time)
+
+The OpenTelemetry .NET `LogRecord.Copy()` implementation copies **`LogRecordData`** (a struct) from the live record, which **includes the log’s event timestamp** set at emit time. Tail-aligned buffering therefore keeps **when the log was emitted**, not when the span ended or when the batch exported. [**`LogRecordTimestampTests`**](tests/OtelTailLogs.Tests/LogRecordTimestampTests.cs) cover reflection **`Copy`** and a **delayed flush** through **`TailAlignedLogBufferProcessor`**. The **`OtlpLogExporter`** maps **`LogRecord.Timestamp`** to OTLP’s primary log **`time`** field (nanoseconds), i.e. it does not substitute “export wall clock” for event time on that field.
 
 ## HyperDX Local
 
@@ -35,28 +70,84 @@ cd examples/SimpleExample
 dotnet run
 ```
 
-The sample hosts a background loop (1–10 with a  **2 second** pause between ticks), emitting **traces**, **metrics**, and **logs** to the OTLP endpoint. Set **`OTEL_EXPORTER_OTLP_ENDPOINT`** to the **collector base URL** only (e.g. `http://localhost:4318`); the app appends **`/v1/traces`**, **`/v1/metrics`**, and **`/v1/logs`** for HttpProtobuf (setting only the base on `OtlpExporterOptions.Endpoint` without a path makes the SDK POST to `/` and return **404**).
+The apps hosts a background loop (1–10 with a **2 second** pause between ticks), emitting **traces**, **metrics**, and **logs** to the OTLP endpoint. Set **`OTEL_EXPORTER_OTLP_ENDPOINT`** to the **collector base URL** only (e.g. `http://localhost:4318`); the app appends **`/v1/traces`**, **`/v1/metrics`**, and **`/v1/logs`** for HttpProtobuf (setting only the base on `OtlpExporterOptions.Endpoint` without a path makes the SDK POST to `/` and return **404**).
 
 Optional **`SIMPLE_EXAMPLE_RUN_SECONDS`**: stop the host after N seconds (used in Compose for a fixed-length run).
 
-**Logs in HyperDX:** register OTLP log export with **`Services.AddOpenTelemetry().WithLogging(...).AddOtlpExporter(...)`**. Relying only on **`LoggingBuilder.AddOpenTelemetry`** (without **`WithLogging`**) often disconnects log export from the OpenTelemetry hosting lifecycle, so you can see traces/metrics but not **`ILogger`** output in the backend.
+**Logs in HyperDX:** use **`WithLogging`** and the tail-aligned OTLP processor factory above so logging participates in the OpenTelemetry host lifecycle.
 
 ### Tail-based sampling (hybrid)
 
-Tracing follows the pattern in [Tail-based sampling](https://opentelemetry.io/docs/languages/dotnet/traces/tail-based-sampling):
+Tracing follows [Tail-based sampling](https://opentelemetry.io/docs/languages/dotnet/traces/tail-based-sampling). Use **`AddTailSampling(samplingOptions)`** so the library registers both the **`ParentBasedSampler`** chain (record-only fallbacks) and **`TailSamplingActivityProcessor`**, which keeps hybrid tail behavior and drives **`TraceLogCoordinationHub`** for log alignment.
 
-- **`ParentBasedSampler`** (from OpenTelemetry) with **`RecordOnlySampler`** for remote/local unsampled parents so spans stay `RecordOnly` until the tail step—see `TailSamplingExtensions.ApplyTailSamplingSampler`.
-- **`AddTailSampling`** registers that sampler chain plus **`TailSamplingProcessor`** (or call **`ApplyTailSamplingSampler`** alone if you supply your own `OnEnd` processor).
-- **`TailSamplingProcessor`** — **errors are always exported** for spans that end as **`RecordOnly`** (non-recorded parent path). Root spans here use normal head sampling; see the [tail sampling doc](https://opentelemetry.io/docs/languages/dotnet/traces/tail-based-sampling) if you add unsampled parents again.
+- **`TailSamplingActivityProcessor`** — shipped with this library; promotes **`Recorded`** on tail errors for **`RecordOnly`** spans and notifies the hub on every span end (pair with **`AddTailSampling`**, not a separate ad hoc processor).
 - **Head probability** — default **50%** via **`SamplingOptions.SamplingPercent`**; the sample reads `SIMPLE_EXAMPLE_HEAD_SAMPLE_RATIO` as **0–1** and converts to percent.
 
-Each loop iteration starts **one** root span **`ProcessMessage`** (`ActivityKind.Consumer`, no parent), similar to a message consumer or one-shot request handler: **`ILogger`** calls during that tick attach to **that** trace. The counter still tags **`iteration`**. Iteration **3** sets **`Error`** on the span (subject to head/tail sampling). There is no long-lived outer span and no nested child spans under each tick.
+Each loop iteration starts one root span **`ProcessMessage`**. **`ILogger`** during that tick is aligned to that trace. Iteration **3** sets **`Error`** on the span.
+
+## Stress / comparison harness
+
+**Processors vs exporter:** Integration tests use **`InMemoryExporter<T>`**; production uses OTLP. All are **`BaseExporter`** implementations in front of the same **`BatchLogRecordExportProcessor`**. **Tail-aligned buffering** adds GC because each correlated log calls **`LogRecord.Copy()`** while waiting for span end. **OTLP** then adds Protobuf serialization, HTTP, and sink behavior on top of that.
+
+### Macro: `OtelTailLogs.Benchmarks`
+
+Process-wide **`GC.GetTotalAllocatedBytes(true)`**, **`bytesPerLog`**, throughput, and GC collection deltas.
+
+**Default (`--export noop`):** inner exporter is a no-op — measures processor + allocation overhead without network (good for comparing tail vs baseline in isolation).
+
+**Full OTLP (`--export otlp`):** uses **`OtlpLogExporter`** (HTTP/protobuf) to **`{base}/v1/logs`**, same batch settings as the noop path. Set the collector base URL with **`--otlp-base`** or **`OTEL_EXPORTER_OTLP_ENDPOINT`** (path is appended automatically; use the **base** only, e.g. `http://localhost:4318`).
+
+**HyperDX via Testcontainers (`--sink hyperdx`):** starts the same **`docker.hyperdx.io/hyperdx/hyperdx-local`** image as Compose, waits for OTLP **HTTP 4318**, and sets the OTLP base URL to the mapped host port. Requires Docker. First pull can be slow; override image with **`BENCHMARK_HYPERDX_IMAGE`**. If the daemon uses a non-local host, set **`BENCHMARK_DOCKER_HOST`** (defaults to **`localhost`**).
+
+```bash
+cd benchmarks/OtelTailLogs.Benchmarks
+
+# Processors only (no network)
+dotnet run -c Release -- --scenario tail --threads 4 --total-logs 100000 --export noop
+
+# Full OTLP against an already-running sink (e.g. docker compose up hyperdx-local)
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+dotnet run -c Release -- --scenario tail --threads 4 --total-logs 100000 --export otlp
+
+# Full OTLP + ephemeral HyperDX (Docker)
+dotnet run -c Release -- --scenario tail --threads 4 --total-logs 100000 --sink hyperdx
+
+# Baselines
+dotnet run -c Release -- --scenario baseline --export noop --threads 4 --total-logs 100000
+dotnet run -c Release -- --scenario baseline-50 --export noop --threads 4 --total-logs 100000
+# Optional: compacting GC before measuring
+dotnet run -c Release -- --scenario tail --export noop --gc-start --total-logs 100000
+```
+
+**`baseline-50`** drops ~50% of logs **before** the batch processor — rough volume comparison only, not semantic tail alignment.
+
+### Micro: `OtelTailLogs.MicroBenchmarks` (BenchmarkDotNet)
+
+Isolates **`LogRecordCopyHelper.Copy`** with **`MemoryDiagnoser`** (e.g. bytes per copy). Use **Release** and a real job when tuning:
+
+```bash
+cd benchmarks/OtelTailLogs.MicroBenchmarks
+dotnet run -c Release -- --filter '*LogRecordCopyBenchmarks*'
+# Quick sanity (1 iteration):
+dotnet run -c Release -- --job dry --filter '*LogRecordCopyBenchmarks*'
+```
 
 ## Layout
 
 | Path | Purpose |
-|------|--------|
-| `src/OtelTailLogs` | Shared library (extend here) |
-| `examples/SimpleExample` | Minimal generic-host console demo with OTel |
+|------|---------|
+| `src/OtelTailLogs` | Library: buffer, hub, tail activity processor, DI helpers |
+| `tests/OtelTailLogs.Tests` | Unit tests + integration test (in-memory exporters, 50% + errors over 1000 ticks) |
+| `benchmarks/OtelTailLogs.Benchmarks` | Macro stress (noop vs full OTLP, optional HyperDX Testcontainer) |
+| `benchmarks/OtelTailLogs.MicroBenchmarks` | BenchmarkDotNet: `LogRecordCopy` allocations/latency |
+| `examples/SimpleExample` | Generic-host demo with OTel |
 
 Solution file: `OtelTailLogs.slnx`.
+
+### Integration test (sampling + tail-aligned logs)
+
+[`TailSamplingTailAlignedLogsIntegrationTests`](tests/OtelTailLogs.Tests/TailSamplingTailAlignedLogsIntegrationTests.cs) runs **`AddTailSampling`** plus **`TailAlignedLogBufferProcessor`** and captures telemetry with **`InMemoryExporter<T>`** — no dry-run sampler: behavior is validated from **actual** exported spans and logs. Assertions:
+
+- **Traces:** `SimpleActivityExportProcessor` only exports **`Activity.Recorded`**; total count sits in a binomial band around **100 forced errors + ~½ of 900 success ticks**.
+- **Errors:** every forced-failure **`ActivityTraceId`** appears among exported activities (tail promotion).
+- **Logs:** **1000** records (one per tick after span-end flush).

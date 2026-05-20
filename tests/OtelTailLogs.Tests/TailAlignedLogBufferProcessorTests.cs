@@ -1,0 +1,135 @@
+using System.Diagnostics;
+using Microsoft.Extensions.Logging;
+using OpenTelemetry;
+using OpenTelemetry.Logs;
+using Xunit;
+
+namespace OtelTailLogs.Tests;
+
+public sealed class TailAlignedLogBufferProcessorTests
+{
+    [Fact]
+    public void No_trace_context_forwards_immediately()
+    {
+        using var factory = CreateFactory(out var exporter, out _);
+        var log = factory.CreateLogger("c");
+        log.LogInformation("hello");
+        Assert.Single(exporter.Items);
+        Assert.Equal("hello", exporter.Items[0].Body);
+    }
+
+    [Fact]
+    public void With_trace_buffers_until_activity_notified()
+    {
+        using var factory = CreateFactory(out var exporter, out var hub);
+        using var listen = CreateListener();
+
+        var src = new ActivitySource("TailAlignedTests");
+        var log = factory.CreateLogger("c");
+
+        using (var act = src.StartActivity("op"))
+        {
+            Assert.NotNull(act);
+            log.LogInformation("in trace");
+            Assert.Empty(exporter.Items);
+            hub.NotifyActivityEnded(act);
+        }
+
+        Assert.Single(exporter.Items);
+        Assert.Equal("in trace", exporter.Items[0].Body);
+    }
+
+    [Fact]
+    public void Global_capacity_flushes_oldest_first()
+    {
+        var options = new TailAlignedLogBufferOptions
+        {
+            MaxBufferedRecords = 2,
+            MaxBufferedLogsPerTrace = 100,
+            MaxDistinctPendingTraces = 100,
+        };
+
+        using var factory = CreateFactory(out var exporter, out var hub, options);
+        using var listen = CreateListener();
+        var src = new ActivitySource("TailAlignedTests");
+        var log = factory.CreateLogger("c");
+
+        Activity? act1;
+        using (act1 = src.StartActivity("x"))
+        {
+            log.LogInformation("first");
+        }
+
+        Activity? act2;
+        using (act2 = src.StartActivity("y"))
+        {
+            log.LogInformation("second");
+        }
+
+        Assert.Single(exporter.Items);
+        Assert.Equal("first", exporter.Items[0].Body);
+
+        Activity? act3;
+        using (act3 = src.StartActivity("z"))
+        {
+            log.LogInformation("third");
+        }
+
+        Assert.Equal(2, exporter.Items.Count);
+        Assert.Contains(exporter.Items, x => x.Body == "second");
+
+        hub.NotifyActivityEnded(act3!);
+        Assert.Equal(3, exporter.Items.Count);
+        Assert.Contains(exporter.Items, x => x.Body == "third");
+    }
+
+    private static IDisposable CreateListener()
+    {
+        var l = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "TailAlignedTests",
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+        };
+        ActivitySource.AddActivityListener(l);
+        return new DelegateDisposable(() => l.Dispose());
+    }
+
+    private static ILoggerFactory CreateFactory(
+        out ListExporter exporter,
+        out TraceLogCoordinationHub hub,
+        TailAlignedLogBufferOptions? bufferOptions = null)
+    {
+        exporter = new ListExporter();
+        hub = new TraceLogCoordinationHub();
+        var inner = new SimpleLogRecordExportProcessor(exporter);
+        var buffer = new TailAlignedLogBufferProcessor(inner, hub, bufferOptions ?? new TailAlignedLogBufferOptions());
+        return LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
+        {
+            o.IncludeFormattedMessage = true;
+            o.ParseStateValues = true;
+            o.AddProcessor(buffer);
+        }));
+    }
+
+    private sealed class DelegateDisposable : IDisposable
+    {
+        private readonly Action _dispose;
+        public DelegateDisposable(Action dispose) => _dispose = dispose;
+        public void Dispose() => _dispose();
+    }
+}
+
+internal sealed class ListExporter : BaseExporter<LogRecord>
+{
+    public List<LogRecord> Items { get; } = new();
+
+    public override ExportResult Export(in Batch<LogRecord> batch)
+    {
+        foreach (var r in batch)
+        {
+            Items.Add(r);
+        }
+
+        return ExportResult.Success;
+    }
+}
