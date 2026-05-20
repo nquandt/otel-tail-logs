@@ -1,0 +1,92 @@
+# Build outputs
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+[Rr]elease/
+[Dd]ebug/
+[Dd]ebugPublic/
+[Rr]eleases/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+[Bb]uild/
+.msbuilduser
+
+# .NET / MSBuild
+*.mdb
+*.opendb
+*.VC.db
+*.VC.VC.opendb
+project.lock.json
+project.fragment.lock.json
+artifacts/
+csx/
+*.rptproj.rsuser
+*.rsp.backup
+
+# NuGet
+*.nupkg
+*.snupkg
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+*.nuget.props
+*.nuget.targets
+.nuget/
+
+# User / IDE — Visual Studio
+.vs/
+*.user
+*.userosscache
+*.sln.docstates
+*.suo
+*.userprefs
+*.pidb
+*.svclog
+*.cachefile
+*.vsp
+*.vspx
+*.sap
+*.DotSettings.user
+
+# Rider / IntelliJ
+.idea/
+*.sln.iml
+
+# VS Code (local-only; uncomment if you never commit workspace settings)
+# .vscode/
+
+# Test / coverage
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+*.trx
+*.coverage
+*.coveragexml
+coverage*.json
+coverage*.xml
+*.dotCover
+
+# Docker / local volumes (if you ever mount under repo)
+.volumes/
+
+# OS / tooling
+.DS_Store
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Env / secrets (keep local)
+.env
+.env.*
+!.env.example
+
+# Misc
+*.log
+*.tmp
+*.temp
+*.swp
+*~

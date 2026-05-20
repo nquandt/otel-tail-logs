@@ -1,0 +1,28 @@
+# HyperDX Local — single image: https://github.com/hyperdxio/hyperdx/blob/main/LOCAL.md
+# OTLP: http://localhost:4318 (HTTP), 4317 (gRPC). UI: http://localhost:8080
+name: otel-tail-logs
+
+services:
+  hyperdx-local:
+    image: docker.hyperdx.io/hyperdx/hyperdx-local:latest
+    container_name: hyperdx-local
+    ports:
+      - "8080:8080" # UI
+      - "8000:8000" # API (UI backend)
+      - "8002:8002" # HTTP logging endpoint
+      - "4317:4317" # OTLP gRPC
+      - "4318:4318" # OTLP HTTP
+    environment:
+      USAGE_STATS_ENABLED: "false"
+
+  simple-example:
+    build:
+      context: .
+      dockerfile: examples/SimpleExample/Dockerfile
+    restart: "no"
+    environment:
+      # Use the Compose service name — inside a container, localhost is THIS container, not HyperDX.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://hyperdx-local:4318
+      SIMPLE_EXAMPLE_RUN_SECONDS: "30"
+    depends_on:
+      - hyperdx-local
