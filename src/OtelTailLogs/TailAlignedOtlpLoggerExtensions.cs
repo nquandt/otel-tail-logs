@@ -12,7 +12,7 @@ namespace OtelTailLogs;
 /// OpenTelemetry does not expose the processor instance created by <c>AddOtlpExporter</c>, so you cannot reliably do
 /// <c>AddProcessor(buffer)</c> and then <c>AddOtlpExporter</c> expecting the buffer to wrap only OTLP without duplicating
 /// exporters or depending on undocumented ordering. Use <c>AddTailAlignedOtlpExporter</c> <strong>instead of</strong>
-/// <c>AddOtlpExporter</c> for logs (one OTLP export path). A longer upstream wish list lives in <c>docs/opentelemetry-dotnet-log-pipeline.md</c>.
+/// <c>AddOtlpExporter</c> for logs (one OTLP export path).
 /// </para>
 /// <para>
 /// Requires <see cref="ServiceCollectionExtensions.AddTailAlignedLogBuffering(IServiceCollection, Action{TailAlignedLogBufferOptions}?)"/> on the same <c>IServiceCollection</c> so <see cref="TraceLogCoordinationHub"/> and buffer options are available.

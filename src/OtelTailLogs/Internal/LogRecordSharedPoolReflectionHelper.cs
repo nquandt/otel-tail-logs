@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Reflection;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
@@ -12,7 +13,16 @@ namespace OtelTailLogs.Internal;
 /// </summary>
 internal static class LogRecordSharedPoolReflectionHelper
 {
-    private static readonly Lazy<ReflectionCache> Cache = new(() => new ReflectionCache());
+    // Null when reflection setup failed (incompatible SDK version) — all public methods
+    // degrade gracefully: TryRetainLiveForTailBuffer returns false (caller falls back to Copy()),
+    // ReturnAfterInnerBatchOnEnd is a no-op.
+    private static readonly ReflectionCache? Cache = TryCreate();
+
+    private static ReflectionCache? TryCreate()
+    {
+        try { return new ReflectionCache(); }
+        catch { return null; } // fail-open: processor falls back to LogRecordCopyHelper.Copy()
+    }
 
     /// <summary>
     /// Best-effort: set <c>LoggerProviderSdk.threadStaticPool</c> to null so rentals use
@@ -23,6 +33,7 @@ internal static class LogRecordSharedPoolReflectionHelper
     public static void TryCoerceLoggerProviderToSharedLogRecordPool(BaseProvider loggerProvider)
     {
         ArgumentNullException.ThrowIfNull(loggerProvider);
+        if (Cache is null) return; // reflection unavailable; no-op
         var t = loggerProvider.GetType();
         if (t.Name != "LoggerProviderSdk")
         {
@@ -41,16 +52,16 @@ internal static class LogRecordSharedPoolReflectionHelper
     public static bool TryRetainLiveForTailBuffer(LogRecord data, out LogRecord record)
     {
         ArgumentNullException.ThrowIfNull(data);
-        var c = Cache.Value;
-        var source = c.GetSource(data);
+        if (Cache is null) { record = data; return false; } // fall back to Copy()
+        var source = Cache.GetSource(data);
         if (source != LogRecordSourceValues.FromSharedPool)
         {
             record = data;
             return false;
         }
 
-        c.Buffer(data);
-        c.AddReference(data);
+        Cache.Buffer(data);
+        Cache.AddReference(data);
         record = data;
         return true;
     }
@@ -63,13 +74,13 @@ internal static class LogRecordSharedPoolReflectionHelper
     public static void ReturnAfterInnerBatchOnEnd(LogRecord data)
     {
         ArgumentNullException.ThrowIfNull(data);
-        var c = Cache.Value;
-        if (c.GetSource(data) != LogRecordSourceValues.FromSharedPool)
+        if (Cache is null) return; // reflection unavailable; no-op
+        if (Cache.GetSource(data) != LogRecordSourceValues.FromSharedPool)
         {
             return;
         }
 
-        c.SharedPoolReturn(data);
+        Cache.SharedPoolReturn(data);
     }
 
     private enum LogRecordSourceValues
@@ -81,7 +92,7 @@ internal static class LogRecordSharedPoolReflectionHelper
 
     private sealed class ReflectionCache
     {
-        private readonly FieldInfo? _sourceField;
+        private readonly Func<LogRecord, int> _getSource;
         private readonly Action<LogRecord> _buffer;
         private readonly Action<LogRecord> _addReference;
         private readonly Action<LogRecord> _sharedPoolReturn;
@@ -89,7 +100,27 @@ internal static class LogRecordSharedPoolReflectionHelper
         public ReflectionCache()
         {
             var lr = typeof(LogRecord);
-            _sourceField = lr.GetField("Source", BindingFlags.Instance | BindingFlags.NonPublic);
+            var sourceField = lr.GetField("Source", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            // Compiled lambda: zero-allocation field read (avoids FieldInfo.GetValue boxing per call).
+            //
+            // Note: [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "Source")] cannot be used here
+            // even on .NET 10+ because the field type is LogRecord+LogRecordSource (an internal nested
+            // enum). The CLR enforces exact type-identity for UnsafeAccessor field access, so neither
+            // `ref int` nor a local mirror-enum return type is accepted (both throw MissingFieldException
+            // at runtime). The compiled delegate is the practical zero-allocation ceiling until the
+            // runtime relaxes this restriction. See docs/architecture.md §6 for context.
+            if (sourceField != null)
+            {
+                var param = Expression.Parameter(typeof(LogRecord), "lr");
+                _getSource = Expression.Lambda<Func<LogRecord, int>>(
+                    Expression.ConvertChecked(Expression.Field(param, sourceField), typeof(int)),
+                    param).Compile();
+            }
+            else
+            {
+                _getSource = static _ => 0; // CreatedManually fallback
+            }
 
             var buffer = lr.GetMethod("Buffer", BindingFlags.Instance | BindingFlags.NonPublic, Type.EmptyTypes);
             if (buffer is null)
@@ -149,17 +180,7 @@ internal static class LogRecordSharedPoolReflectionHelper
         }
 
         public LogRecordSourceValues GetSource(LogRecord data)
-        {
-            if (_sourceField is null)
-            {
-                return LogRecordSourceValues.CreatedManually;
-            }
-
-            var raw = _sourceField.GetValue(data);
-            return raw is null
-                ? LogRecordSourceValues.CreatedManually
-                : (LogRecordSourceValues)(int)raw;
-        }
+            => (LogRecordSourceValues)_getSource(data);
 
         public void Buffer(LogRecord data) => _buffer(data);
 

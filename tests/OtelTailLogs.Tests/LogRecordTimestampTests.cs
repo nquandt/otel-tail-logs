@@ -50,7 +50,10 @@ public sealed class LogRecordTimestampTests
         var exporter = new ListExporter();
         var inner = new SimpleLogRecordExportProcessor(exporter);
         var hub = new TraceLogCoordinationHub();
-        var buffer = new TailAlignedLogBufferProcessor(inner, hub, new TailAlignedLogBufferOptions());
+        var buffer = new TailAlignedLogBufferProcessor(
+            inner,
+            hub,
+            new TailAlignedLogBufferOptions());
         using var tap = new EmitTimestampTapProcessor(buffer);
 
         using var factory = LoggerFactory.Create(b => b.AddOpenTelemetry(o =>

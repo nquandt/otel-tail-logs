@@ -22,6 +22,10 @@ namespace OtelTailLogs.Benchmarks;
 /// correlated logs retain live pooled records (<c>Buffer()</c> + refcount) instead of <c>LogRecord.Copy()</c> after the first rental;
 /// OTLP adds serialization, HTTP, and back-pressure on top of processor cost.
 /// </para>
+/// <para>
+/// Optional <c>--minimal-logger-options</c>: omit <see cref="OpenTelemetryLoggerOptions.IncludeFormattedMessage"/> and
+/// <see cref="OpenTelemetryLoggerOptions.ParseStateValues"/> so macro numbers isolate processor cost (default retains rich formatter settings for pessimistic totals).
+/// </para>
 /// </remarks>
 internal static class Program
 {
@@ -40,6 +44,7 @@ internal static class Program
         var simulateSpanDelayMs = Math.Clamp(ParseIntArg(args, "--simulate-span-delay-ms", 0), 0, 120_000);
         var forceGcStart = args.Contains("--gc-start");
         var forceActivityListenerAllData = args.Contains("--activity-listener-all-data");
+        var minimalLoggerOptions = args.Contains("--minimal-logger-options");
 
         var sinkMode = ParseArg(args, "--sink", "none");
         var export = ParseArg(args, "--export", "noop");
@@ -111,7 +116,15 @@ internal static class Program
             var allocatedStart = GC.GetTotalAllocatedBytes(true);
 
             var sw = Stopwatch.StartNew();
-            Run(scenario, threads, totalLogs, export, otlpBase, headSamplingPercent, simulateSpanDelayMs);
+            Run(
+                scenario,
+                threads,
+                totalLogs,
+                export,
+                otlpBase,
+                headSamplingPercent,
+                simulateSpanDelayMs,
+                minimalLoggerOptions);
             sw.Stop();
 
             var allocatedEnd = GC.GetTotalAllocatedBytes(true);
@@ -128,7 +141,8 @@ internal static class Program
                 : "noop-batch";
             Console.WriteLine(
                 $"scenario={scenario} threads={threads} totalLogs={totalLogs} export={exportLabel} " +
-                $"headSamplePercent={headSamplingPercent.ToString("G", CultureInfo.InvariantCulture)} simulateSpanDelayMs={simulateSpanDelayMs} forceActivityListenerAllData={forceActivityListenerAllData}");
+                $"headSamplePercent={headSamplingPercent.ToString("G", CultureInfo.InvariantCulture)} simulateSpanDelayMs={simulateSpanDelayMs} " +
+                $"forceActivityListenerAllData={forceActivityListenerAllData} minimalLoggerOptions={minimalLoggerOptions}");
             Console.WriteLine($"elapsedMs={sw.ElapsedMilliseconds} logsPerSec={logsPerSec:F0}");
             Console.WriteLine(
                 $"allocatedBytesTotal≈{allocatedEnd - allocatedStart:N0} bytesPerLog≈{bytesPerLog:F1} (process-wide, precise counter)");
@@ -170,6 +184,7 @@ internal static class Program
             "  --head-sample-percent N   (tail + baseline tracer root ratio 0–100; default 50)\n" +
             "  --simulate-span-delay-ms N   (sleep after emit, before Activity dispose; stresses buffer residency / GC)\n" +
             "                                (clamped 0–120000; wall-clock explodes — use small total-logs)\n" +
+            "  --minimal-logger-options   (disables IncludeFormattedMessage + ParseStateValues — isolate buffer CPU vs logger shape)\n" +
             "  --activity-listener-all-data   (forces every Activity sampled as AllData; skews ratios — default off)\n" +
             "Deprecated: --real-otlp → --export otlp\n" +
             "Env: BENCHMARK_HYPERDX_IMAGE (optional), BENCHMARK_DOCKER_HOST (default localhost)\n" +
@@ -183,7 +198,8 @@ internal static class Program
         string export,
         string? otlpBase,
         double headSamplingPercent,
-        int simulateSpanDelayMs)
+        int simulateSpanDelayMs,
+        bool minimalLoggerOptions)
     {
         var perThread = Math.Max(1, totalLogs / Math.Max(1, threads));
         var hub = new TraceLogCoordinationHub();
@@ -223,8 +239,9 @@ internal static class Program
 
         using var loggerFactory = LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
         {
-            o.IncludeFormattedMessage = true;
-            o.ParseStateValues = true;
+            var fmt = !minimalLoggerOptions;
+            o.IncludeFormattedMessage = fmt;
+            o.ParseStateValues = fmt;
             o.AddProcessor(logRoot);
         }));
 

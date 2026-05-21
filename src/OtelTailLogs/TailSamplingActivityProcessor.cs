@@ -26,8 +26,14 @@ public sealed class TailSamplingActivityProcessor : BaseProcessor<Activity>
 
         if (!activity.Recorded)
         {
-            var isError = activity.Status == ActivityStatusCode.Error
-                || string.Equals(activity.GetTagItem(_statusTagName)?.ToString(), "ERROR", StringComparison.Ordinal);
+            var isError = activity.Status == ActivityStatusCode.Error;
+            if (!isError)
+            {
+                var tagRaw = activity.GetTagItem(_statusTagName);
+                isError = tagRaw is string es
+                    ? es.Equals("ERROR", StringComparison.Ordinal)
+                    : string.Equals(tagRaw?.ToString(), "ERROR", StringComparison.Ordinal);
+            }
 
             if (isError)
             {

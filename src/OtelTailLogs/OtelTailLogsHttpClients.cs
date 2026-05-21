@@ -7,5 +7,10 @@ namespace OtelTailLogs;
 /// </summary>
 public static class OtelTailLogsHttpClients
 {
+    /// <summary>
+    /// The named <see cref="System.Net.Http.HttpClient"/> used by
+    /// <see cref="ServiceCollectionExtensions.CreateTailAlignedOtlpLogProcessor"/> for HTTP/Protobuf OTLP log export.
+    /// Register with <c>services.AddHttpClient(OtelTailLogsHttpClients.OtlpLogExporter)</c>.
+    /// </summary>
     public const string OtlpLogExporter = "OtlpLogExporter";
 }

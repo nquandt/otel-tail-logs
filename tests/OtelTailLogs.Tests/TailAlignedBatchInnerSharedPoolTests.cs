@@ -28,7 +28,10 @@ public sealed class TailAlignedBatchInnerSharedPoolTests
             scheduledDelayMilliseconds: 1000,
             exporterTimeoutMilliseconds: 30_000,
             maxExportBatchSize: 512);
-        using var buffer = new TailAlignedLogBufferProcessor(inner, hub, new TailAlignedLogBufferOptions());
+        using var buffer = new TailAlignedLogBufferProcessor(
+            inner,
+            hub,
+            new TailAlignedLogBufferOptions());
 
         using var factory = LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
         {

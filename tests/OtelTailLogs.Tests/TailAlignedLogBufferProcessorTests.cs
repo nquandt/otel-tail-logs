@@ -150,7 +150,10 @@ public sealed class TailAlignedLogBufferProcessorTests
         exporter = new ListExporter();
         hub = new TraceLogCoordinationHub();
         var inner = new SimpleLogRecordExportProcessor(exporter);
-        var buffer = new TailAlignedLogBufferProcessor(inner, hub, bufferOptions ?? new TailAlignedLogBufferOptions());
+        var buffer = new TailAlignedLogBufferProcessor(
+            inner,
+            hub,
+            bufferOptions ?? new TailAlignedLogBufferOptions());
         return LoggerFactory.Create(b => b.AddOpenTelemetry(o =>
         {
             o.IncludeFormattedMessage = true;

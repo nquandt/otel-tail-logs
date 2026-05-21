@@ -2,32 +2,48 @@
 
 Guidance for humans and coding agents working in this repository.
 
-## Purpose (why this library exists)
+---
 
-**`OtelTailLogs`** bridges **OpenTelemetry .NET logging** and **tail-based / hybrid trace sampling**:
+## Purpose
 
-- **Span-correlated `ILogger` records** are **buffered** until the related **`Activity` ends**, then forwarded to the normal log export pipeline (typically **`BatchLogRecordExportProcessor` → OTLP**).
-- **`TailSamplingActivityProcessor`** maintains **hybrid tail sampling** (e.g. promote **`Recorded`** on errors) and calls **`TraceLogCoordinationHub.NotifyActivityEnded`** so logs flush with **up-to-date `TraceFlags`** aligned to exported traces.
+**`OtelTailLogs`** bridges **OpenTelemetry .NET logging** and **tail-based / hybrid trace
+sampling**:
+
+- Span-correlated `ILogger` records are **buffered** until the related `Activity` ends, then
+  forwarded to the normal log export pipeline (typically `BatchLogRecordExportProcessor → OTLP`).
+- `TailSamplingActivityProcessor` maintains hybrid tail sampling (promotes `Recorded` on errors)
+  and calls `TraceLogCoordinationHub.NotifyActivityEnded` so logs flush with up-to-date
+  `TraceFlags` aligned to exported traces.
 - Logs **without** trace context pass through **immediately** (no buffer).
 
-**Non-goals:** replacing the SDK’s OTLP stack, or promising zero allocation — the feature **intentionally extends `LogRecord` lifetime** until span end when correlating.
+**Non-goals:** replacing the SDK's OTLP stack, or eliminating all allocation — the library
+intentionally extends `LogRecord` lifetime until span-end for correlated logs.
 
-## Safety & consumer impact
+---
 
-- **Bounded buffers:** caps + FIFO eviction + optional TTL — see **`TailAlignedLogBufferOptions`**. Under pressure the library **fails open** (e.g. **`Copy()`** failure bypasses buffering).
-- **Reflection:** shared-pool / `LogRecord` coordination uses **internal OTel APIs** — version CI matrix matters.
-- **GC:** tail alignment can increase **mid-lived retention** vs straight batch (e.g. **`Gen1`**) because buffered **`LogRecord` graphs** wait for **consumer-defined span duration**. We optimize **lock hold time** and **allocation churn** where we control it; we **cannot** control how long host apps keep spans open.
+## Documentation
 
-## Layout (quick map)
+| Doc | Purpose |
+|---|---|
+| `README.md` | Quick-start, registration, config table, dev workflow |
+| `docs/architecture.md` | Problem statement, data-model invariants, design decisions, benchmark history |
+| `docs/consumer-playbook.md` | Tuning guide: `MaxBufferedRecords`, TTL, pool retain vs copy, signals |
+
+---
+
+## Layout
 
 | Area | Role |
-|------|------|
+|---|---|
 | `src/OtelTailLogs/` | Library: buffer, hub, tail activity processor, DI / OTLP helpers |
 | `tests/OtelTailLogs.Tests/` | Unit + integration tests |
-| `benchmarks/OtelTailLogs.Benchmarks/` | Macro harness (`--scenario tail|baseline|…`, GC flags, `--simulate-span-delay-ms`) |
-| `benchmarks/OtelTailLogs.MicroBenchmarks/` | BenchmarkDotNet (e.g. `LogRecordCopy`) |
-| `docs/` | Profiling playbooks, optimization log, benchmark text exports |
-| `examples/SimpleExample/` | Host demo |
+| `benchmarks/OtelTailLogs.Benchmarks/` | Macro stress harness (`--scenario tail|baseline`, GC flags) |
+| `benchmarks/OtelTailLogs.MicroBenchmarks/` | BenchmarkDotNet micro-benchmarks |
+| `docs/` | Architecture, consumer playbook |
+| `examples/SimpleExample/` | Full OTLP + hybrid tail sampling example |
+| `scripts/verify-change.sh` | `dotnet test` + paired macro `tail`/`baseline` snapshot gate |
+
+---
 
 ## Build & test
 
@@ -36,32 +52,61 @@ dotnet build -c Release
 dotnet test -c Release
 ```
 
-Macro stress (from `benchmarks/OtelTailLogs.Benchmarks`):
+### After every library or perf-affecting change
+
+Run the full gate before considering work done:
 
 ```bash
-dotnet run -c Release -- --scenario tail --threads 8 --total-logs 8000000 --export noop --gc-start
+./scripts/verify-change.sh                         # 8M logs, 8 threads (~2 min)
+VERIFY_QUICK=1 ./scripts/verify-change.sh          # 500K logs, faster loop
+VERIFY_APPEND_LOG=docs/benchmark-results/my-change.log ./scripts/verify-change.sh
 ```
 
-See **`README.md`** and **`docs/gc-consumer-impact-profiling.md`**.
+Each run prints a `=== Comparison snapshot ===` block. Diff it against the previous run
+(same `VERIFY_*` flags). Focus on **`bytesPerLog`** and **`gcCollections`**; `logs/sec` is
+noisy.
 
-## Git checkpoints (tags)
+**Current baseline (8M logs, 8 threads, noop export):**
 
-We use **annotated or lightweight tags** as **“we are here; things were working”** markers before risky refactors (Tier B concurrency, pooling, etc.). Examples that already existed in repo history include tags like **`working-tail-logs`** / **`basic-trace-tail-sampling`** — compare with **`git log`**, **`git show <tag>`**, **`git diff <tag>..HEAD`**.
+| | `bytesPerLog` | gen0 | gen1 | gen2 |
+|---|---|---|---|---|
+| Tail | ~609 | ~658 | ~354 | ~67 |
+| Baseline | ~613 | ~594 | ~1 | ~0 |
 
-**Suggested practice:** Before large changes, **`git tag checkpoint/<short-description>`** (or project naming convention). This repo added **`checkpoint/pre-tier-b-optimizations`** ahead of buffering / GC follow-ups.
+Tail-specific overhead ≈ −4 B/log (within noise — zero allocation above baseline).
 
-When asked to rollback or bisect:
-
-```bash
-git checkout checkpoint/pre-tier-b-optimizations
-# or
-git diff checkpoint/pre-tier-b-optimizations..HEAD -- src/OtelTailLogs/
-```
+---
 
 ## Conventions for agents
 
-- Prefer **minimal, reviewable diffs**; match existing style (nullable, naming, processor patterns).
-- **Do not** widen public API surface without README / XML doc updates when behavior is consumer-visible.
-- **Tier B** optimizations (striped locks / queue redesign): require **stress + `dotnet test` + harness** deltas; beware **deadlocks** mixing global FIFO with per-trace structures.
-- **Tier B warmup (started):** `TailAlignedLogBufferProcessor` pooled **`BufferedEntry`** shells (`B2a`); **`B1a`** splits **`_initializationLock`** vs **`_bufferLock`**. Full striping (**`B1b`**) deferred (global FIFO + eviction invariants).
-- **Commits:** Only when the user asks (this file documents tags; tagging may accompany an explicit checkpoint commit).
+- Match existing style (nullable, naming, processor patterns). Keep diffs minimal and reviewable.
+- **Every change to `src/` or the benchmark harness:** run `./scripts/verify-change.sh` and
+  compare the snapshot to the prior run before calling work done.
+- **Do not** widen the public API surface without updating `README.md` and XML docs.
+- **Do not** add locking inside the buffer's critical section or call inner processor `OnEnd`
+  while holding `_lock` — both violate the no-deadlock invariant.
+- Commits only when the user explicitly asks.
+
+---
+
+## Git checkpoints
+
+Use annotated or lightweight tags as "things were working here" markers before risky changes:
+
+```bash
+git tag checkpoint/<short-description>
+git diff checkpoint/<short-description>..HEAD -- src/OtelTailLogs/
+```
+
+---
+
+## Current state
+
+The processor is complete. All optimization work is done. Tests: 8/8 green. See
+`docs/architecture.md §8` for the full benchmark history and `docs/architecture.md §6`
+for documented constraints (including the `[UnsafeAccessor]` ceiling and the remaining
+gen1 driver).
+
+There are no open performance work items. The remaining gen1 elevation (~354 vs baseline ~1)
+is due to entry lifetime across span duration — a fundamental property with no library-level
+lever remaining.
