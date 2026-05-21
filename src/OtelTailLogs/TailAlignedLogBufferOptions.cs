@@ -13,11 +13,12 @@ public enum TailAlignedFlushTrigger
 }
 
 /// <summary>
-/// Memory and behavior bounds for <see cref="TailAlignedLogBufferProcessor"/>.
-/// All limits are hard caps: the processor never grows unbounded while buffering.
+/// Memory and behaviour bounds for <see cref="TailAlignedLogBufferProcessor"/>.
 /// </summary>
 /// <remarks>
-/// Under pressure the buffer flushes oldest entries first (FIFO) to make room.
+/// On global cap overflow, new logs pass through to the inner processor immediately rather
+/// than evicting buffered entries — data is never lost. On per-span cap overflow, the oldest
+/// log in that span is dropped to make room for the newest.
 /// On copy/reflection errors, the live record is passed through without buffering (fail-open).
 /// </remarks>
 public sealed class TailAlignedLogBufferOptions
@@ -29,9 +30,9 @@ public sealed class TailAlignedLogBufferOptions
     public int MaxBufferedLogsPerTrace { get; set; } = 256;
 
     /// <summary>
-    /// Pre-sizes the internal <c>Dictionary&lt;ActivityTraceId, TraceChain&gt;</c> to reduce rehashing under
-    /// sustained load with many concurrent traces. This is <b>not</b> a hard cap: the dictionary grows
-    /// beyond this value if needed. To bound total memory, rely on <see cref="MaxBufferedRecords"/>.
+    /// Pre-sizes the internal per-stripe dictionaries to reduce rehashing under
+    /// sustained load with many concurrent traces. This is <b>not</b> a hard cap.
+    /// To bound total memory, rely on <see cref="MaxBufferedRecords"/>.
     /// </summary>
     public int MaxDistinctPendingTraces { get; set; } = 1024;
 

@@ -88,8 +88,11 @@ public sealed class TailAlignedLogBufferProcessorTests
     }
 
     [Fact]
-    public void Global_capacity_flushes_oldest_first()
+    public void Global_capacity_passthrough_on_overflow()
     {
+        // With MaxBufferedRecords = 2, the first two logs fill the buffer.
+        // The third log overflows and is passed through to the inner processor immediately
+        // rather than evicting an older entry — we never lose data, downstream sorts by timestamp.
         var options = new TailAlignedLogBufferOptions
         {
             MaxBufferedRecords = 2,
@@ -102,33 +105,28 @@ public sealed class TailAlignedLogBufferProcessorTests
         var src = new ActivitySource("TailAlignedTests");
         var log = factory.CreateLogger("c");
 
+        // Fill the buffer with two in-flight spans (no hub.NotifyActivityEnded yet).
         Activity? act1;
-        using (act1 = src.StartActivity("x"))
-        {
-            log.LogInformation("first");
-        }
+        using (act1 = src.StartActivity("x")) log.LogInformation("first");
 
         Activity? act2;
-        using (act2 = src.StartActivity("y"))
-        {
-            log.LogInformation("second");
-        }
+        using (act2 = src.StartActivity("y")) log.LogInformation("second");
 
-        Assert.Single(exporter.Items);
-        Assert.Equal("first", exporter.Items[0].Body);
+        Assert.Empty(exporter.Items); // both are buffered, nothing exported yet
 
+        // Third log: buffer is full → passed through immediately.
         Activity? act3;
-        using (act3 = src.StartActivity("z"))
-        {
-            log.LogInformation("third");
-        }
+        using (act3 = src.StartActivity("z")) log.LogInformation("third");
 
-        Assert.Equal(2, exporter.Items.Count);
-        Assert.Contains(exporter.Items, x => x.Body == "second");
+        Assert.Single(exporter.Items);                           // "third" passed through
+        Assert.Equal("third", exporter.Items[0].Body);
 
-        hub.NotifyActivityEnded(act3!);
+        // Flushing the buffered spans delivers the held logs.
+        hub.NotifyActivityEnded(act1!);
+        hub.NotifyActivityEnded(act2!);
         Assert.Equal(3, exporter.Items.Count);
-        Assert.Contains(exporter.Items, x => x.Body == "third");
+        Assert.Contains(exporter.Items, x => x.Body == "first");
+        Assert.Contains(exporter.Items, x => x.Body == "second");
     }
 
     private static IDisposable CreateListener()

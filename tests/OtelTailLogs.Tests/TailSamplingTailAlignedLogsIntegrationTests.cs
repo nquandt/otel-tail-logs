@@ -311,7 +311,7 @@ public sealed class TailSamplingTailAlignedLogsIntegrationTests
         var samplingOptions = new SamplingOptions { EnableTailSampling = true, SamplingPercent = 50.0 };
 
         var exportedActivities = new List<Activity>();
-        var exportedLogs = new List<LogRecord>();
+        var exportedLogSnapshots = new List<(ActivityTraceId TraceId, ActivityTraceFlags TraceFlags)>();
 
         var traceExporter = new InMemoryExporter<Activity>(exportedActivities);
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
@@ -320,8 +320,10 @@ public sealed class TailSamplingTailAlignedLogsIntegrationTests
             .AddProcessor(new SimpleActivityExportProcessor(traceExporter))
             .Build();
 
-        var logExporter = new InMemoryExporter<LogRecord>(exportedLogs);
-        var logInner = new SimpleLogRecordExportProcessor(logExporter);
+        // Use a snapshot exporter: LogRecord objects are pooled and reused after export,
+        // so storing live references yields stale data once the pool recycles them.
+        var logInner = new SimpleLogRecordExportProcessor(new DelegateExporter(r =>
+            exportedLogSnapshots.Add((r.TraceId, r.TraceFlags))));
         var logBuffer = new TailAlignedLogBufferProcessor(
             logInner, hub,
             new TailAlignedLogBufferOptions { MaxBufferedRecords = 2048 });
@@ -353,18 +355,16 @@ public sealed class TailSamplingTailAlignedLogsIntegrationTests
         loggerFactory.Dispose();
         Assert.True(tracerProvider.ForceFlush(10_000));
 
-        Assert.Equal(iterations, exportedLogs.Count);
+        Assert.Equal(iterations, exportedLogSnapshots.Count);
 
-        // Activities are only forwarded to the exporter when Recorded.
-        // Any log whose TraceId is absent from that set was dropped by the sampler.
         var sampledTraceIds = exportedActivities.Select(a => a.TraceId).ToHashSet();
 
-        foreach (var record in exportedLogs)
+        foreach (var (traceId, traceFlags) in exportedLogSnapshots)
         {
-            var expected = sampledTraceIds.Contains(record.TraceId)
+            var expected = sampledTraceIds.Contains(traceId)
                 ? ActivityTraceFlags.Recorded
                 : ActivityTraceFlags.None;
-            Assert.Equal(expected, record.TraceFlags);
+            Assert.Equal(expected, traceFlags);
         }
     }
 
@@ -420,5 +420,21 @@ public sealed class TailSamplingTailAlignedLogsIntegrationTests
         Assert.Single(exporter.Items);
         Assert.Equal(ActivityTraceFlags.Recorded, exporter.Items[0].TraceFlags);
         Assert.Equal(parent.TraceId, exporter.Items[0].TraceId);
+    }
+}
+
+/// <summary>
+/// Minimal exporter that invokes a callback per record instead of storing live references.
+/// Necessary when <see cref="LogRecord"/> instances are returned to the shared pool after
+/// export — stored references would yield stale/overwritten data on later assertions.
+/// </summary>
+internal sealed class DelegateExporter : BaseExporter<LogRecord>
+{
+    private readonly Action<LogRecord> _onExport;
+    internal DelegateExporter(Action<LogRecord> onExport) => _onExport = onExport;
+    public override ExportResult Export(in Batch<LogRecord> batch)
+    {
+        foreach (var r in batch) _onExport(r);
+        return ExportResult.Success;
     }
 }

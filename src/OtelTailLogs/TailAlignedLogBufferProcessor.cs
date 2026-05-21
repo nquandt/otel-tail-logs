@@ -5,64 +5,62 @@ using System.Threading;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
 using OtelTailLogs.Internal;
-// ReSharper disable InconsistentlySynchronizedField  (TLS pool uses its own strategy, not _lock)
 
 namespace OtelTailLogs;
 
 /// <summary>
-/// Buffers span-correlated <see cref="LogRecord"/> instances until the owning <see cref="System.Diagnostics.Activity"/>
-/// ends, stamps final <see cref="System.Diagnostics.ActivityTraceFlags"/>, then forwards to an inner processor
-/// (typically <see cref="BatchLogRecordExportProcessor"/>). Logs without trace context pass through immediately.
+/// Buffers span-correlated <see cref="LogRecord"/> instances until the owning
+/// <see cref="System.Diagnostics.Activity"/> ends, stamps the final
+/// <see cref="System.Diagnostics.ActivityTraceFlags"/>, then forwards to an inner processor.
+/// Logs without trace context pass through immediately.
 /// </summary>
 /// <remarks>
-/// <b>Design principles:</b>
+/// <b>Hot-path design:</b>
 /// <list type="bullet">
-///   <item>One lock (<c>_lock</c>) guards all shared state. No shard locks, no staging indirection.</item>
-///   <item>Pool capacity equals <see cref="TailAlignedLogBufferOptions.MaxBufferedRecords"/> — zero allocations at steady state.</item>
-///   <item>Delivery is synchronous on the span-end thread, immediately outside <c>_lock</c>. No thread-pool
-///         pump: this keeps <see cref="BufferedEntry"/> lifetimes in gen0 for any GC that fires between log
-///         emit and span end.</item>
-///   <item>Thread-local <see cref="BufferedEntry"/> pool — each thread rents and returns entries to its own
-///         <see cref="Stack{T}"/> with no lock. A shared overflow pool (guarded by <c>_overflowLock</c>) handles
-///         cross-thread returns when a thread's TLS slot is full. In practice the overflow lock is almost never
-///         acquired at steady state under balanced thread load.</item>
-///   <item>Global FIFO is doubly-linked (O(1) removal from any position). Per-trace chain is singly-linked
-///         (O(1) head removal, O(1) tail append). Three pointer fields per entry, not four.</item>
+///   <item><b>One lock per operation.</b> Buffer state is split across 16 independent
+///         <see cref="StripeState"/> instances keyed by <c>SpanKey.GetHashCode()</c>. Each stripe
+///         owns a plain <see cref="Dictionary{TKey,TValue}"/> guarded by a single <c>object</c>
+///         lock. Different traces hash to different stripes and never contend. The same stripe
+///         lock covers both the dictionary operation <em>and</em> the array append inside
+///         <see cref="SpanBucket"/>, so <see cref="SpanBucket"/> needs no lock of its own.</item>
+///   <item><b>Zero allocation at steady state.</b> <see cref="SpanBucket"/> instances are pooled
+///         and reused. Their internal arrays are pre-allocated to 8 slots — enough for the vast
+///         majority of spans without resizing. Only spans that emit more than
+///         <c>2^n</c> logs trigger a single <see cref="Array.Resize"/> per doubling, and those
+///         oversized buckets are not returned to the pool.</item>
+///   <item><b>Lock-free flush.</b> <see cref="SpanBucket.FlushTo"/> runs after the bucket has
+///         been removed from the stripe dictionary — it is exclusively owned by the flushing
+///         thread and requires no synchronisation.</item>
+///   <item><b>Pass-through on overflow.</b> When the global cap is reached, new logs are
+///         forwarded immediately rather than evicting buffered entries. Data is never dropped;
+///         downstream consumers sort by timestamp.</item>
 /// </list>
-/// <b>Invariant:</b> the global-FIFO head is always the head of its trace's per-trace chain.
-/// This makes TTL sweeps and force-flush O(1) per entry without scanning.
 /// </remarks>
 public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
 {
+    // ── stripe constants ───────────────────────────────────────────────────────
+    private const int StripeCount = 16;
+    private const int StripeMask  = StripeCount - 1;
+
+    // SpanBucket pool limits
+    private const int BucketPoolCapacity  = 256; // max pooled buckets
+    private const int BucketMaxPooledSize = 32;  // don't pool buckets whose array grew past this
+
     private readonly BaseProcessor<LogRecord> _inner;
     private readonly TraceLogCoordinationHub _hub;
     private readonly TailAlignedLogBufferOptions _options;
-    private readonly bool _captureParentSpanId;
+    private readonly bool _useParentSpanId;
     private readonly long _ttlThresholdTicks;
-    private readonly int _maxBuffered;
-    private readonly int _maxPerTrace;
-    private readonly int _poolCapacity;
+    private readonly int _maxTotal;
+    private readonly int _maxPerSpan;
     private readonly Timer? _ttlTimer;
 
-    // ── single lock for buffer state ──────────────────────────────────────────
-    private readonly object _lock = new();
+    private readonly StripeState[] _stripes;
+    private int _totalCount; // Interlocked — approximate total, used only as a hint
 
-    // ── buffer state (all under _lock) ─────────────────────────────────────────
-    private readonly Dictionary<ActivityTraceId, TraceChain> _byTrace;
-    private BufferedEntry? _fifoHead;
-    private BufferedEntry? _fifoTail;
-    private int _count;
+    private readonly Stack<SpanBucket> _bucketPool = new(BucketPoolCapacity);
+    private readonly object _bucketPoolLock = new();
 
-    // ── entry pool: thread-local slots + shared overflow ────────────────────────
-    // Hot path (rent/return) is lock-free: each thread uses its own Stack<BufferedEntry>.
-    // Only when a TLS slot is full does a return fall through to _overflowPool (rare at
-    // steady state under balanced thread load). TLS slot capacity = _poolCapacity; this is
-    // safe because total entries in circulation at any moment is ≤ _poolCapacity (the buffer cap).
-    private readonly ThreadLocal<Stack<BufferedEntry>> _tlsPool;
-    private readonly Stack<BufferedEntry> _overflowPool;
-    private readonly object _overflowLock = new();
-
-    // ── one-time initialization (separate init lock, never held on hot path) ───
     private readonly object _initLock = new();
     private volatile bool _initialized;
     private bool _poolCoerced;
@@ -75,26 +73,23 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         TraceLogCoordinationHub hub,
         TailAlignedLogBufferOptions options)
     {
-        _inner = innerProcessor ?? throw new ArgumentNullException(nameof(innerProcessor));
-        _hub = hub ?? throw new ArgumentNullException(nameof(hub));
-        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _inner   = innerProcessor ?? throw new ArgumentNullException(nameof(innerProcessor));
+        _hub     = hub            ?? throw new ArgumentNullException(nameof(hub));
+        _options = options        ?? throw new ArgumentNullException(nameof(options));
 
-        _captureParentSpanId = options.FlushTrigger == TailAlignedFlushTrigger.OnParentSpanEnd;
+        _useParentSpanId   = options.FlushTrigger == TailAlignedFlushTrigger.OnParentSpanEnd;
         _ttlThresholdTicks = DurationToStopwatchTicks(options.MaxRecordAge);
-        _maxBuffered = options.MaxBufferedRecords;
-        _maxPerTrace = options.MaxBufferedLogsPerTrace;
+        _maxTotal          = options.MaxBufferedRecords;
+        _maxPerSpan        = options.MaxBufferedLogsPerTrace;
 
-        // Pool sized to match buffer capacity: after warm-up no new BufferedEntry allocations.
-        _poolCapacity = Math.Max(32, options.MaxBufferedRecords);
-        _tlsPool = new ThreadLocal<Stack<BufferedEntry>>(
-            () => new Stack<BufferedEntry>(_poolCapacity));
-        _overflowPool = new Stack<BufferedEntry>(_poolCapacity);
-
-        // Single dictionary pre-sized to expected distinct-trace count.
-        var dictCap = options.MaxDistinctPendingTraces > 0
+        var totalDictCap  = options.MaxDistinctPendingTraces > 0
             ? options.MaxDistinctPendingTraces
             : Math.Max(64, options.MaxBufferedRecords);
-        _byTrace = new Dictionary<ActivityTraceId, TraceChain>(dictCap);
+        var stripeDictCap = Math.Max(4, totalDictCap / StripeCount);
+
+        _stripes = new StripeState[StripeCount];
+        for (var i = 0; i < StripeCount; i++)
+            _stripes[i] = new StripeState(stripeDictCap);
 
         _hub.SpanEnded += OnSpanEnded;
 
@@ -111,27 +106,26 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
     {
         if (!_initialized) EnsureInitializedOnce();
 
-        // Untraced logs bypass the buffer entirely.
-        if (data.TraceId == default)
-        {
-            _inner.OnEnd(data);
-            return;
-        }
+        if (data.TraceId == default) { _inner.OnEnd(data); return; }
 
-        // Retain live pooled record (or copy) before taking _lock — reflection is not lock-safe.
+        var waitForSpanId = _useParentSpanId
+            ? (Activity.Current?.ParentSpanId ?? default)
+            : data.SpanId;
+
+        if (waitForSpanId == default) { _inner.OnEnd(data); return; }
+
+        // Retain or copy before any lock — reflection is not lock-safe.
         LogRecord record;
-        bool retainedLive;
+        bool retained;
         if (LogRecordSharedPoolReflectionHelper.TryRetainLiveForTailBuffer(data, out record))
         {
-            retainedLive = true;
+            retained = true;
+            Interlocked.Increment(ref LiveRetainCount);
         }
         else
         {
-            try
-            {
-                record = LogRecordCopyHelper.Copy(data);
-                retainedLive = false;
-            }
+            Interlocked.Increment(ref CopyFallbackCount);
+            try   { record = LogRecordCopyHelper.Copy(data); retained = false; }
             catch
             {
                 EmitSignal(TailAlignedBufferSignalKind.BypassCopyFailed);
@@ -140,166 +134,116 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
             }
         }
 
-        var traceId = data.TraceId;
-        var emitSpanId = data.SpanId;
-        var parentSpanId = _captureParentSpanId ? (Activity.Current?.ParentSpanId ?? default) : default;
-        var ticks = Stopwatch.GetTimestamp();
-
-        // Rent from pool BEFORE acquiring _lock (pool uses _poolLock, independent).
-        var entry = RentFromPool();
-        entry.TraceId = traceId;
-        entry.EmitSpanId = emitSpanId;
-        entry.ParentSpanId = parentSpanId;
-        entry.Record = record;
-        entry.RetainedLive = retainedLive;
-        entry.EnqueuedTicks = ticks;
-        entry.NextInTrace = null;
-
-        // Entries to deliver outside the lock (chained via FifoNext, which is null post-detach).
-        BufferedEntry? deliverHead = null;
-        BufferedEntry? deliverTail = null;
-
-        lock (_lock)
+        // Global cap: pass through rather than evicting buffered entries.
+        if (_maxTotal > 0 && Volatile.Read(ref _totalCount) >= _maxTotal)
         {
-            // Append to per-trace chain.
-            if (_byTrace.TryGetValue(traceId, out var chain))
-            {
-                chain.Tail!.NextInTrace = entry;
-                chain.Tail = entry;
-                chain.Count++;
-                _byTrace[traceId] = chain;
-
-                // Per-trace cap: evict oldest entry for this trace (O(1) — chain head).
-                if (_maxPerTrace > 0 && chain.Count > _maxPerTrace)
-                {
-                    var evict = chain.Head!;
-                    chain.Head = evict.NextInTrace;
-                    if (chain.Head == null) chain.Tail = null;
-                    chain.Count--;
-                    _byTrace[traceId] = chain;
-                    evict.NextInTrace = null;
-                    DetachFifoUnlocked(evict);   // FifoNext/Prev now null
-                    _count--;
-                    LinkDelivery(ref deliverHead, ref deliverTail, evict);
-                    EmitSignalUnlocked(TailAlignedBufferSignalKind.EarlyFlushForPerTraceCap);
-                }
-            }
-            else
-            {
-                _byTrace[traceId] = new TraceChain { Head = entry, Tail = entry, Count = 1 };
-            }
-
-            // Append to global FIFO.
-            AppendFifoUnlocked(entry);
-            _count++;
-
-            // Global cap: evict from FIFO head until within limit.
-            // Invariant: FIFO head == per-trace chain head for that trace.
-            while (_maxBuffered > 0 && _count >= _maxBuffered && _fifoHead != null)
-            {
-                var evict = _fifoHead;
-                DetachFifoUnlocked(evict);
-                _count--;
-                RemoveTraceChainHeadUnlocked(evict);
-                evict.NextInTrace = null;
-                LinkDelivery(ref deliverHead, ref deliverTail, evict);
-                EmitSignalUnlocked(TailAlignedBufferSignalKind.EarlyFlushForCapacity);
-            }
+            _inner.OnEnd(record);
+            if (retained) LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(record);
+            EmitSignal(TailAlignedBufferSignalKind.EarlyFlushForCapacity);
+            return;
         }
 
-        DeliverChain(deliverHead);
+        var key    = new SpanKey(data.TraceId, waitForSpanId);
+        var stripe = StripeFor(in key);
+        bool appended;
+
+        lock (stripe.Lock)
+        {
+            if (!stripe.Buckets.TryGetValue(key, out var bucket))
+            {
+                bucket = RentBucket();
+                stripe.Buckets[key] = bucket;
+            }
+            // TryAppend runs under the stripe lock — SpanBucket needs no lock of its own.
+            appended = bucket.TryAppend(record, retained, _maxPerSpan);
+        }
+
+        if (appended)
+        {
+            Interlocked.Increment(ref _totalCount);
+        }
+        else
+        {
+            // Per-span cap hit: pass through.
+            _inner.OnEnd(record);
+            if (retained) LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(record);
+            EmitSignal(TailAlignedBufferSignalKind.EarlyFlushForPerTraceCap);
+        }
     }
 
     // ── span-end flush ─────────────────────────────────────────────────────────
 
     private void OnSpanEnded(ActivitySpanEnded ended)
     {
-        if (_count == 0) return;
+        if (Volatile.Read(ref _totalCount) == 0) return;
 
-        BufferedEntry? deliverHead = null;
-        BufferedEntry? deliverTail = null;
+        var key    = new SpanKey(ended.TraceId, ended.SpanId);
+        var stripe = StripeFor(in key);
+        SpanBucket? bucket;
 
-        lock (_lock)
+        lock (stripe.Lock)
         {
-            if (!_byTrace.TryGetValue(ended.TraceId, out var chain)) return;
-
-            // Walk the singly-linked per-trace chain, splice out matching entries.
-            BufferedEntry? prev = null;
-            var entry = chain.Head;
-            while (entry != null)
-            {
-                var next = entry.NextInTrace;
-                if (ShouldFlush(entry, ended))
-                {
-                    // Remove from per-trace chain.
-                    if (prev == null) chain.Head = next;
-                    else prev.NextInTrace = next;
-                    if (next == null) chain.Tail = prev;
-                    chain.Count--;
-                    _count--;
-
-                    // Remove from global FIFO (O(1) — doubly linked).
-                    DetachFifoUnlocked(entry);
-                    entry.NextInTrace = null;
-                    entry.Record!.TraceFlags = ended.TraceFlags;
-                    LinkDelivery(ref deliverHead, ref deliverTail, entry);
-                }
-                else
-                {
-                    prev = entry;
-                }
-                entry = next;
-            }
-
-            if (chain.Head == null) _byTrace.Remove(ended.TraceId);
-            else _byTrace[ended.TraceId] = chain;
+            // Remove hands us exclusive ownership of the bucket — no further contention.
+            if (!stripe.Buckets.Remove(key, out bucket)) return;
         }
 
-        DeliverChain(deliverHead);
+        var flushed = bucket.FlushTo(_inner, ended.TraceFlags);
+        Interlocked.Add(ref _totalCount, -flushed);
+        ReturnBucket(bucket);
     }
 
     // ── TTL sweep ──────────────────────────────────────────────────────────────
 
     private void FlushExpiredByTtl()
     {
-        if (_disposed || _ttlThresholdTicks <= 0 || _count == 0) return;
+        if (_disposed || _ttlThresholdTicks <= 0 || Volatile.Read(ref _totalCount) == 0) return;
 
         var now = Stopwatch.GetTimestamp();
-        BufferedEntry? deliverHead = null;
-        BufferedEntry? deliverTail = null;
 
-        lock (_lock)
+        foreach (var stripe in _stripes)
         {
-            // FIFO is oldest-first. Once the head hasn't expired, nothing after it has.
-            // Invariant: FIFO head == per-trace chain head → O(1) removal from both structures.
-            while (_fifoHead != null
-                   && ElapsedTicks(now, _fifoHead.EnqueuedTicks) >= _ttlThresholdTicks)
+            // Collect expired keys first (minimize lock hold time).
+            List<SpanKey>? expired = null;
+            lock (stripe.Lock)
             {
-                var evict = _fifoHead;
-                DetachFifoUnlocked(evict);
-                _count--;
-                RemoveTraceChainHeadUnlocked(evict);
-                evict.NextInTrace = null;
-                LinkDelivery(ref deliverHead, ref deliverTail, evict);
-                EmitSignalUnlocked(TailAlignedBufferSignalKind.EarlyFlushForTtl);
+                foreach (var kv in stripe.Buckets)
+                {
+                    if (ElapsedTicks(now, kv.Value.CreatedTicks) >= _ttlThresholdTicks)
+                    {
+                        expired ??= new List<SpanKey>();
+                        expired.Add(kv.Key);
+                    }
+                }
+            }
+
+            if (expired is null) continue;
+
+            foreach (var key in expired)
+            {
+                SpanBucket? bucket;
+                lock (stripe.Lock) { stripe.Buckets.Remove(key, out bucket); }
+                if (bucket is null) continue;
+
+                var flushed = bucket.FlushTo(_inner, traceFlags: null);
+                Interlocked.Add(ref _totalCount, -flushed);
+                EmitSignal(TailAlignedBufferSignalKind.EarlyFlushForTtl);
+                ReturnBucket(bucket);
             }
         }
-
-        DeliverChain(deliverHead);
     }
 
     // ── force-flush / shutdown / dispose ──────────────────────────────────────
 
     protected override bool OnForceFlush(int timeoutMilliseconds)
     {
-        var flushed = FlushAllPendingToInner();
+        var flushed = FlushAll();
         NotifyHeavyDrain(flushed);
         return _inner.ForceFlush(timeoutMilliseconds);
     }
 
     protected override bool OnShutdown(int timeoutMilliseconds)
     {
-        var flushed = FlushAllPendingToInner();
+        var flushed = FlushAll();
         NotifyHeavyDrain(flushed);
         return _inner.Shutdown(timeoutMilliseconds);
     }
@@ -311,176 +255,78 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         {
             _ttlTimer?.Dispose();
             _hub.SpanEnded -= OnSpanEnded;
-            var flushed = FlushAllPendingToInner();
+            var flushed = FlushAll();
             NotifyHeavyDrain(flushed);
             _inner.Dispose();
-            // Dispose TLS pool: releases per-thread Stack instances. All BufferedEntry shells held
-            // in TLS at this point have null Record fields (delivered above) — safe to GC.
-            _tlsPool.Dispose();
         }
         _disposed = true;
         base.Dispose(disposing);
     }
 
-    private int FlushAllPendingToInner()
+    private int FlushAll()
     {
-        BufferedEntry? deliverHead = null;
-        BufferedEntry? deliverTail = null;
-        int count = 0;
-
-        lock (_lock)
+        int total = 0;
+        foreach (var stripe in _stripes)
         {
-            // Drain FIFO head-first (invariant: head == per-trace chain head).
-            while (_fifoHead != null)
+            List<SpanBucket>? buckets = null;
+            lock (stripe.Lock)
             {
-                var evict = _fifoHead;
-                DetachFifoUnlocked(evict);
-                _count--;
-                RemoveTraceChainHeadUnlocked(evict);
-                evict.NextInTrace = null;
-                LinkDelivery(ref deliverHead, ref deliverTail, evict);
-                count++;
+                if (stripe.Buckets.Count == 0) continue;
+                buckets = new List<SpanBucket>(stripe.Buckets.Values);
+                stripe.Buckets.Clear();
+            }
+            foreach (var bucket in buckets)
+            {
+                total += bucket.FlushTo(_inner, traceFlags: null);
+                ReturnBucket(bucket);
             }
         }
-
-        DeliverChain(deliverHead);
-        return count;
+        Interlocked.Add(ref _totalCount, -total);
+        return total;
     }
 
-    // ── delivery helpers ───────────────────────────────────────────────────────
+    // ── bucket pool ────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Delivers all entries in the chain (linked via <see cref="BufferedEntry.FifoNext"/>)
-    /// to the inner processor, then returns shells to the pool.
-    /// Neither pass holds <c>_lock</c> — pool uses its own <c>_poolLock</c> so delivery
-    /// never blocks concurrent <see cref="OnEnd"/> or <see cref="OnSpanEnded"/> callers.
-    /// </summary>
-    private void DeliverChain(BufferedEntry? head)
-    {
-        if (head == null) return;
-
-        // Pass 1: deliver — no lock held.
-        for (var cur = head; cur != null; cur = cur.FifoNext)
-        {
-            var rec = cur.Record!;
-            _inner.OnEnd(rec);
-            if (cur.RetainedLive) LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(rec);
-        }
-
-        // Pass 2: return shells to pool via _poolLock (never blocks buffer ops).
-        var node = head;
-        while (node != null)
-        {
-            var next = node.FifoNext;
-            ReturnToPool(node);
-            node = next;
-        }
-    }
-
-    // ── structural helpers (all called under _lock) ───────────────────────────
-
-    private void AppendFifoUnlocked(BufferedEntry entry)
-    {
-        entry.FifoPrev = _fifoTail;
-        entry.FifoNext = null;
-        if (_fifoTail != null) _fifoTail.FifoNext = entry;
-        else _fifoHead = entry;
-        _fifoTail = entry;
-    }
-
-    private void DetachFifoUnlocked(BufferedEntry entry)
-    {
-        var prev = entry.FifoPrev;
-        var next = entry.FifoNext;
-        if (prev != null) prev.FifoNext = next; else _fifoHead = next;
-        if (next != null) next.FifoPrev = prev; else _fifoTail = prev;
-        entry.FifoPrev = null;
-        entry.FifoNext = null;  // now safe to reuse FifoNext as delivery-chain link
-    }
-
-    /// <summary>
-    /// Removes the per-trace chain entry that is the current head for <paramref name="entry"/>'s trace.
-    /// Must only be called for entries that ARE the per-trace chain head (i.e., removed from FIFO head
-    /// or via TTL sweep which advances head-first). See invariant in class doc.
-    /// </summary>
-    private void RemoveTraceChainHeadUnlocked(BufferedEntry entry)
-    {
-        if (!_byTrace.TryGetValue(entry.TraceId, out var tc)) return;
-        tc.Head = entry.NextInTrace;
-        tc.Count--;
-        if (tc.Head == null) _byTrace.Remove(entry.TraceId);
-        else _byTrace[entry.TraceId] = tc;
-    }
-
-    /// <summary>
-    /// Rents a <see cref="BufferedEntry"/> shell: TLS slot first (no lock), shared overflow
-    /// second (brief lock), fresh allocation last.
-    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private BufferedEntry RentFromPool()
+    private SpanBucket RentBucket()
     {
-        var tls = _tlsPool.Value!;
-        if (tls.Count > 0) return tls.Pop();
-        lock (_overflowLock)
+        lock (_bucketPoolLock)
         {
-            if (_overflowPool.Count > 0) return _overflowPool.Pop();
+            if (_bucketPool.Count > 0)
+            {
+                var b = _bucketPool.Pop();
+                b.Reinitialize();
+                return b;
+            }
         }
-        return new BufferedEntry();
+        return new SpanBucket();
     }
 
-    /// <summary>
-    /// Returns a cleared <see cref="BufferedEntry"/> shell: TLS slot first (no lock, up to
-    /// <c>_poolCapacity</c> per slot), shared overflow second (brief lock).
-    /// </summary>
-    private void ReturnToPool(BufferedEntry entry)
+    private void ReturnBucket(SpanBucket bucket)
     {
-        entry.Record = null;
-        entry.RetainedLive = false;
-        entry.FifoPrev = null;
-        entry.FifoNext = null;
-        entry.NextInTrace = null;
-        entry.EnqueuedTicks = 0;
-
-        var tls = _tlsPool.Value!;
-        if (tls.Count < _poolCapacity)
+        // Don't pool buckets whose arrays ballooned — they'd hold large arrays indefinitely.
+        if (bucket.ArraySize > BucketMaxPooledSize) return;
+        lock (_bucketPoolLock)
         {
-            tls.Push(entry);
-            return;
-        }
-        lock (_overflowLock)
-        {
-            if (_overflowPool.Count < _poolCapacity)
-                _overflowPool.Push(entry);
-            // else: let GC collect the surplus shell
+            if (_bucketPool.Count < BucketPoolCapacity)
+                _bucketPool.Push(bucket);
         }
     }
 
-    /// <summary>Links <paramref name="entry"/> into the delivery-chain via its <see cref="BufferedEntry.FifoNext"/> field (null after FIFO detachment).</summary>
-    private static void LinkDelivery(ref BufferedEntry? head, ref BufferedEntry? tail, BufferedEntry entry)
-    {
-        entry.FifoNext = null;
-        if (tail == null) { head = tail = entry; }
-        else { tail.FifoNext = entry; tail = entry; }
-    }
+    // ── stripe selection ───────────────────────────────────────────────────────
 
-    private bool ShouldFlush(BufferedEntry entry, ActivitySpanEnded ended)
-        => _captureParentSpanId
-            ? entry.ParentSpanId.Equals(ended.SpanId)
-            : entry.EmitSpanId.Equals(ended.SpanId);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private StripeState StripeFor(in SpanKey key)
+        => _stripes[(key.GetHashCode() >>> 1) & StripeMask];
 
-    // ── signal helpers ────────────────────────────────────────────────────────
+    // ── signals ────────────────────────────────────────────────────────────────
 
     private void EmitSignal(TailAlignedBufferSignalKind kind)
     {
         var cb = _options.OnSignal;
-        if (cb == null) return;
-        int depth;
-        lock (_lock) { depth = _count; }
-        cb(new TailAlignedBufferSignal { Kind = kind, Depth = depth });
+        if (cb is null) return;
+        cb(new TailAlignedBufferSignal { Kind = kind, Depth = Volatile.Read(ref _totalCount) });
     }
-
-    private void EmitSignalUnlocked(TailAlignedBufferSignalKind kind)
-        => _options.OnSignal?.Invoke(new TailAlignedBufferSignal { Kind = kind, Depth = _count });
 
     private void NotifyHeavyDrain(int flushed)
     {
@@ -488,36 +334,33 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         cb(new TailAlignedBufferSignal { Kind = TailAlignedBufferSignalKind.HeavyBufferFlush, Depth = flushed });
     }
 
-    // ── one-time initialization (not on hot path after first log) ─────────────
+    // ── diagnostics ───────────────────────────────────────────────────────────
+    internal long LiveRetainCount;
+    internal long CopyFallbackCount;
+
+    // ── one-time initialization ───────────────────────────────────────────────
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void EnsureInitializedOnce()
     {
         var p = ParentProvider;
-        if (p == null) return;
-
+        if (p is null) return;
         lock (_initLock)
         {
             p = ParentProvider;
-            if (p == null || _initialized) return;
-
-            if (!_poolCoerced && _inner is BatchLogRecordExportProcessor)
+            if (p is null || _initialized) return;
+            if (!_poolCoerced)
             {
                 LogRecordSharedPoolReflectionHelper.TryCoerceLoggerProviderToSharedLogRecordPool(p);
                 _poolCoerced = true;
             }
-
             if (!ReferenceEquals(_parentForwarded, p))
             {
                 ProcessorParentProvider.ForwardTo(_inner, p);
                 _parentForwarded = p;
             }
-
-            if ((_poolCoerced || _inner is not BatchLogRecordExportProcessor)
-                && _parentForwarded != null)
-            {
+            if (_poolCoerced && _parentForwarded is not null)
                 _initialized = true;
-            }
         }
     }
 
@@ -530,37 +373,110 @@ public sealed class TailAlignedLogBufferProcessor : BaseProcessor<LogRecord>
         return double.IsInfinity(raw) || raw >= long.MaxValue ? long.MaxValue : (long)Math.Max(1, raw);
     }
 
-    private static long ElapsedTicks(long laterTicks, long earlierTicks)
+    private static long ElapsedTicks(long later, long earlier)
     {
-        var delta = unchecked(laterTicks - earlierTicks);
+        var delta = unchecked(later - earlier);
         return delta >= 0 ? delta : 0;
     }
 
     // ── inner types ───────────────────────────────────────────────────────────
 
-    private struct TraceChain
+    /// <summary>
+    /// One independent buffer partition. The stripe lock covers both the
+    /// <see cref="Buckets"/> dictionary and every <see cref="SpanBucket.TryAppend"/>
+    /// call, so <see cref="SpanBucket"/> itself needs no synchronisation.
+    /// </summary>
+    private sealed class StripeState
     {
-        public BufferedEntry? Head;
-        public BufferedEntry? Tail;
-        public int Count;
+        internal readonly object Lock = new();
+        internal readonly Dictionary<SpanKey, SpanBucket> Buckets;
+        internal StripeState(int initialCapacity)
+            => Buckets = new Dictionary<SpanKey, SpanBucket>(capacity: initialCapacity);
     }
 
-    /// <remarks>
-    /// Three pointer fields: two for the global doubly-linked FIFO (O(1) removal from any position)
-    /// and one for the per-trace singly-linked chain (O(1) head removal, O(1) tail append).
-    /// After FIFO detachment, <see cref="FifoNext"/> is reused as the delivery-chain link.
-    /// </remarks>
-    private sealed class BufferedEntry
+    /// <summary>
+    /// Per-span log store. <b>Not thread-safe on its own</b> — all mutations
+    /// (<see cref="TryAppend"/>) happen under the owning stripe's lock.
+    /// <see cref="FlushTo"/> is called after the bucket has been removed from the stripe
+    /// and is therefore exclusively owned by the flushing thread.
+    /// Pre-allocated to 8 slots; resizes by doubling only when a span emits more logs
+    /// than the current capacity. Pooled and reused via <see cref="RentBucket"/>/
+    /// <see cref="ReturnBucket"/>.
+    /// </summary>
+    private sealed class SpanBucket
     {
-        public ActivityTraceId TraceId;
-        public ActivitySpanId EmitSpanId;
-        public ActivitySpanId ParentSpanId;
-        public LogRecord? Record;
-        public bool RetainedLive;
-        public long EnqueuedTicks;
+        private const int InitialCapacity = 8;
 
-        public BufferedEntry? FifoPrev;   // doubly-linked global FIFO
-        public BufferedEntry? FifoNext;   // doubly-linked global FIFO / delivery-chain link post-detach
-        public BufferedEntry? NextInTrace; // singly-linked per-trace chain
+        internal long CreatedTicks = Stopwatch.GetTimestamp();
+
+        private (LogRecord Record, bool Retained)[] _items
+            = new (LogRecord, bool)[InitialCapacity];
+        private int _count;
+
+        internal int ArraySize => _items.Length;
+
+        /// <summary>Reset state for pool reuse — O(1), no allocation.</summary>
+        internal void Reinitialize()
+        {
+            // _items slots were cleared to default by the previous FlushTo call.
+            _count = 0;
+            CreatedTicks = Stopwatch.GetTimestamp();
+        }
+
+        /// <summary>
+        /// Append a log record. Returns <c>false</c> if the per-span cap is reached
+        /// (caller should pass the record through immediately).
+        /// Must be called under the owning stripe's lock.
+        /// </summary>
+        internal bool TryAppend(LogRecord record, bool retained, int maxPerSpan)
+        {
+            if (maxPerSpan > 0 && _count >= maxPerSpan) return false;
+            if (_count == _items.Length)
+                Array.Resize(ref _items, _items.Length * 2);
+            _items[_count++] = (record, retained);
+            return true;
+        }
+
+        /// <summary>
+        /// Forward all buffered records to <paramref name="inner"/> and clear the bucket.
+        /// Pass <c>null</c> for <paramref name="traceFlags"/> to leave flags unchanged
+        /// (TTL / force-flush paths where the final sampling decision is unknown).
+        /// No lock required — caller has exclusive ownership after stripe removal.
+        /// </summary>
+        internal int FlushTo(BaseProcessor<LogRecord> inner, ActivityTraceFlags? traceFlags)
+        {
+            for (var i = 0; i < _count; i++)
+            {
+                var (record, retained) = _items[i];
+                if (traceFlags.HasValue) record.TraceFlags = traceFlags.Value;
+                inner.OnEnd(record);
+                if (retained) LogRecordSharedPoolReflectionHelper.ReturnAfterInnerBatchOnEnd(record);
+                _items[i] = default; // release reference so GC can collect the LogRecord
+            }
+            var count = _count;
+            _count = 0;
+            return count;
+        }
+    }
+
+    /// <summary>
+    /// Buffer key: the specific span whose end event releases this bucket.
+    /// Combining TraceId and SpanId gives a globally unique key without any hash
+    /// collision between different traces that happen to share a SpanId.
+    /// </summary>
+    private readonly struct SpanKey : IEquatable<SpanKey>
+    {
+        private readonly ActivityTraceId _traceId;
+        private readonly ActivitySpanId  _spanId;
+
+        internal SpanKey(ActivityTraceId traceId, ActivitySpanId spanId)
+        {
+            _traceId = traceId;
+            _spanId  = spanId;
+        }
+
+        public bool Equals(SpanKey other) => _traceId == other._traceId && _spanId == other._spanId;
+        public override bool Equals(object? obj) => obj is SpanKey k && Equals(k);
+        public override int GetHashCode() => HashCode.Combine(_traceId, _spanId);
     }
 }
